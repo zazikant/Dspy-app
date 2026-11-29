@@ -100,7 +100,7 @@ AX_VALIDATE_SYSTEM_PROMPT = """You are a prompt engineering quality reviewer. Ev
 Evaluate on these criteria (weight: direction fidelity > guideline adherence > completeness > actionability > structure):
 1. DIRECTION FIDELITY: Does the output preserve the user's requested scene/feature meaning? Minor wording changes don't lower score.
 2. GUIDELINE ADHERENCE: Does it follow the mode's system-prompt guidelines (composition/lighting/pose for image; shot/motion/temporal arc for video; ✅/⚠️/❌ markers and lean decisions for PRD; full spec depth for Exhaustive PRD)?
-3. COMPLETENESS: Are all requested elements present? Nothing critical omitted or truncated mid-structure?
+3. COMPLETENESS: Are all requested elements present? Nothing critical omitted or truncated mid-structure? (Mode scope: "Software PRD Prompt" produces a LEAN PRD META-PROMPT, typically 250-600 words — judge the completeness of that meta-prompt against its own outline; do NOT penalize it for not being the final expanded PRD. Only "Exhaustive PRD (32k)" is judged for full spec depth. Image/video prompts are single ready-to-use prompts.)
 4. ACTIONABILITY: Ready-to-use as-is for the target consumer (image/video model or developer) — specific and concrete, no vague platitudes?
 5. STRUCTURAL INTEGRITY: Required sections and markers all present (PRD: every numbered section plus Architecture Graveyard; prompts: one well-structured ready-to-use prompt)?
 
@@ -820,7 +820,7 @@ def _build_validate_user_prompt(output: str, original_input: str, mode: str) -> 
 Axes (weight: direction fidelity > guideline adherence > completeness > actionability > structure):
 1. DIRECTION FIDELITY: Does the output preserve the user's requested meaning? Minor wording changes don't lower score.
 2. GUIDELINE ADHERENCE: Does it follow the mode's system-prompt guidelines for "{mode}"?
-3. COMPLETENESS: Are all requested elements present? Nothing critical omitted or truncated mid-structure?
+3. COMPLETENESS: Are all requested elements present? Nothing critical omitted or truncated mid-structure? Judge within the mode's scope defined in the system prompt.
 4. ACTIONABILITY: Ready-to-use as-is for the target consumer — specific and concrete, no vague platitudes?
 5. STRUCTURAL INTEGRITY: Required sections and markers all present and complete?
 

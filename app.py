@@ -907,12 +907,14 @@ run_fn, generator, load_error = get_generator(
 # ── AX DSPy quality-gate transport (ported from atomic-graph-opencode) ──
 # Same provider/model/key as run_fn — the gate's validate/refine stages
 # call through this repo's own streaming clients.
-# The AX gate's validate/refine calls share the generation timeout budget:
-# PRD refine passes rewrite a document-scale output that a 55s timeout would
-# kill mid-stream (same reason run_fn needs the bigger budget). The gate's
-# own wall-clock budget (AX_GATE_TIME_BUDGET_S) still governs overall.
+# Gate stages are BOUNDED work — validate returns ≤1,024 JSON tokens; refine
+# writes ≤8,192 tokens for the ≤12k-char documents refine accepts — so the
+# per-call ceiling is a gate-specific cap, NOT run_fn's 600s document-scale
+# generation budget. A tighter cap bounds how long a stalled stage can
+# freeze the status box; the gate's wall-clock budget (AX_GATE_TIME_BUDGET_S)
+# still governs the loop.
 _gate_timeout_s = (
-    600.0 if mode in ("🧠 Software PRD Prompt", "📐 Exhaustive PRD (32k)") else 55.0
+    240.0 if mode in ("🧠 Software PRD Prompt", "📐 Exhaustive PRD (32k)") else 55.0
 )
 # Deploy-skew safety net: a partially-synced checkout (e.g. Streamlit Cloud
 # running the new app.py against a stale ax_pipeline.py that predates the
@@ -964,7 +966,16 @@ def is_valid_output(text):
 # latency-sensitive; the gate returns the best-so-far result when the
 # budget expires (score + issues still surface — they double as Grok-ready
 # feedback for the manual refinement round below).
-AX_GATE_TIME_BUDGET_S = 120
+# MODE-AWARE: image/video prompts validate + refine in seconds, but PRD
+# modes stream document-scale validate/refine calls. Under the old flat
+# 120s the budget expired right after the FIRST refine — the loop stopped
+# before revalidate could run, so the score froze at the first validate
+# (e.g. "iteration=2 score=0.62 passed=False") and never improved. PRD
+# modes now get a document-scale budget that fits validate → refine →
+# revalidate → refine → revalidate end-to-end.
+AX_GATE_TIME_BUDGET_S = (
+    360.0 if (is_prd_mode or is_prd_exhaustive) else 120
+)
 
 
 def _ax_meta(gate):
