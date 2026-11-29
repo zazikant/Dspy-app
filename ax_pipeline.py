@@ -761,7 +761,8 @@ def score_to_100(score: float) -> int:
 # ─── Transport adapter ───────────────────────────────────────────────────────
 
 
-def make_call_llm(provider: str, api_key: str, model: str) -> Callable[..., str]:
+def make_call_llm(provider: str, api_key: str, model: str,
+                  timeout_s: float = 55.0) -> Callable[..., str]:
     """Build the gate's single LLM entry point on top of the repo's unified
     OpenCode gateway client (the GLM 5.3 reference transport).
 
@@ -772,6 +773,9 @@ def make_call_llm(provider: str, api_key: str, model: str) -> Callable[..., str]
     call at 16,384 tokens and auto-continues on finish_reason:'length'.
     The `provider` argument is kept for call-site compatibility (it only
     feeds the model selection upstream); it no longer selects a transport.
+    `timeout_s` lets the caller raise the per-call ceiling for document-
+    scale stages (PRD refine passes) that a 55s timeout would kill
+    mid-stream.
     """
     def call_llm(system_prompt: str, user_content: str,
                  max_tokens: Optional[int] = None, temperature: float = 0.3) -> str:
@@ -784,6 +788,7 @@ def make_call_llm(provider: str, api_key: str, model: str) -> Callable[..., str]
             model=model,
             max_tokens=max_tokens if max_tokens is not None else 8192,
             temperature=temperature,
+            timeout_s=timeout_s,
         )
         return result.content
 

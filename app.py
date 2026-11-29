@@ -504,6 +504,20 @@ ABSOLUTE RULES
                 "format the system prompt specifies.\n\n" + system_prompt
             )
 
+        # ── Mode-aware per-call budgets ──────────────────
+        # Image/Video prompts produce ~300 output tokens — the 55s
+        # Streamlit-friendly per-call timeout is plenty. The PRD modes
+        # generate DOCUMENT-scale output (the Exhaustive signature demands
+        # a 32,000-token spec; refinement rounds re-read the full previous
+        # PRD, ~35k input tokens) — a 55s timeout kills those calls
+        # mid-stream EVERY time, and the retry wrapper just burns 4
+        # timeouts. Give PRD modes the full per-call token cap and a
+        # 10-minute timeout so a single call can actually finish; the
+        # auto-continue loop still chains rounds beyond that.
+        _is_prd_generation = mode in ("🧠 Software PRD Prompt", "📐 Exhaustive PRD (32k)")
+        per_call_max_tokens = 16384 if _is_prd_generation else 8192
+        per_call_timeout_s = 600.0 if _is_prd_generation else 55.0
+
         def run_fn(user_input: str) -> str:
             """Unified OpenCode call — same path for GLM 5.3 and MiniMax M3.
 
@@ -518,7 +532,8 @@ ABSOLUTE RULES
                 ],
                 api_key=api_key,
                 model=model_name,
-                max_tokens=8192,
+                max_tokens=per_call_max_tokens,
+                timeout_s=per_call_timeout_s,
                 temperature=0.7,
             )
             return result.content
@@ -892,7 +907,14 @@ run_fn, generator, load_error = get_generator(
 # ── AX DSPy quality-gate transport (ported from atomic-graph-opencode) ──
 # Same provider/model/key as run_fn — the gate's validate/refine stages
 # call through this repo's own streaming clients.
-call_llm = make_call_llm(provider, _api_key, model_name)
+# The AX gate's validate/refine calls share the generation timeout budget:
+# PRD refine passes rewrite a document-scale output that a 55s timeout would
+# kill mid-stream (same reason run_fn needs the bigger budget). The gate's
+# own wall-clock budget (AX_GATE_TIME_BUDGET_S) still governs overall.
+_gate_timeout_s = (
+    600.0 if mode in ("🧠 Software PRD Prompt", "📐 Exhaustive PRD (32k)") else 55.0
+)
+call_llm = make_call_llm(provider, _api_key, model_name, timeout_s=_gate_timeout_s)
 
 # ====================== SESSION STATE ======================
 img_state  = st.session_state.setdefault("img",  {"prompt_history": [], "last_prompt": "", "original_input": ""})
