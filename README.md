@@ -2,6 +2,25 @@ Never Change this code, any changes leads to abrupt behaviour of Dspy.
 
 Only replace model names from openrouter as and when required.
 
+## Unified provider toggle — GLM 5.3 (default) ⇄ MiniMax M3
+
+Both providers ride the **same unified OpenCode gateway client**
+(`opencode_client.py`) — one identical call path: streaming, retry,
+per-call 16,384-token cap with auto-continue chaining (up to 8 calls ≈
+131K output tokens), and inline `<think>` chain-of-thought filtering.
+The sidebar provider toggle only switches the model name; the same
+OpenCode API key works for both.
+
+- `glm-5.3` — thinking model; the client sends `reasoning_effort: "low"`
+  and reasoning arrives on the separate `reasoning_content` channel.
+- `minimax-m3` — reasoning model; the client sends `reasoning:{enabled:false}`
+  and the `ThinkStreamFilter` strips the gateway's inline `<think>` blocks
+  from the live stream (the toggle is not reliably honored upstream).
+
+`nvidia_client.py` is kept as a thin back-compat shim: it delegates to the
+unified client (preserving the legacy `NVIDIA_NIM_API_KEY` fallback), so
+older imports keep working while MiniMax M3 behaves identically to GLM 5.3.
+
 ## AX DSPy Quality Gate (ported from atomic-graph-opencode)
 
 `ax_pipeline.py` ports the AX DSPy quality gate word-to-word from

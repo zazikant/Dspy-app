@@ -1,391 +1,55 @@
 """
-MiniMax M3 LLM client — streaming chat completions with auto-continue on truncation.
+MiniMax M3 LLM client — BACK-COMPAT SHIM.
 
-Python port of the TypeScript `nvidia-client.ts` pattern from ax-translator /
-google-ads-subagent-vercel / gsap-animation-pipeline. Each call:
-  - Streams the response (chunk-by-chunk) from minimax-m3
-  - Has a hard per-call timeout (DEFAULT_TIMEOUT_S)
-  - Retries once with backoff on transient failures (429 / 5xx / network)
-  - Auto-continues when finish_reason === 'length' — automatically sends another
-    call with the partial output appended as an assistant message + a generic
-    "continue from where you left off" user prompt, then concatenates.
-    The per-call cap is 16,384 tokens; with 7 continuation rounds (8 total
-    calls), we achieve ~128K tokens of effective output capacity.
-  - Strips minimax-m3's inline <think> chain-of-thought from the live stream
-    (ThinkStreamFilter) — see below
-  - Emits structured log lines via on_log so the Streamlit status widget
-    can show progress
+MiniMax M3 now rides the exact same client and call path as GLM 5.3:
+opencode_client.py is the single unified OpenCode-gateway implementation
+(streaming, retry, auto-continue chaining, inline <think> filtering —
+identical for both providers; only the model name differs, and the client
+sends each model family its expected reasoning field shape).
 
-Required env vars:
-    OPENCODE_API_KEY     — your OpenCode API key (from https://opencode.ai/)
-    NVIDIA_NIM_API_KEY   — legacy fallback; this provider used to call NVIDIA
-                           NIM directly (openai/gpt-oss-20b). It now rides the
-                           OpenCode gateway, so the OpenCode key is preferred.
+This module keeps the historical names (`NvidiaResult`,
+`nvidia_chat_stream_controlled`, the constants) so older imports and
+deployments keep working, but every call simply delegates to the unified
+`opencode_chat_stream_controlled`. The per-call 16,384-token cap +
+auto-continue (up to 8 calls, ~131K effective output) and the <think>
+stream filtering all happen inside the unified client now.
+
+Key resolution (legacy behavior preserved): prefers OPENCODE_API_KEY and
+falls back to NVIDIA_NIM_API_KEY for deployments that predate the move to
+the OpenCode gateway.
 
 Gateway: https://opencode.ai/zen/go/v1/chat/completions
 Model:   minimax-m3 (MiniMax M3 reasoning model; replaced gpt-oss-20b 2026-11-29)
-
-Session routing: the gateway requires an `x-opencode-session` header — one
-UUID per streaming call (HTTP 400 MissingSessionID without it).
-
-Model specifics (verified live 2026-11-29):
-    minimax-m3 is a reasoning model with a TOGGLE (catalog metadata:
-    reasoning {toggle:true}, no effort levels) — reasoning_effort is ignored
-    for it. Its chain-of-thought arrives INLINE in content wrapped in
-    <think>...</think> when not disabled; it does NOT use a separate
-    reasoning_content channel like gpt-oss-20b did. The body sends
-    reasoning:{enabled:false}, but the gateway does not honor the toggle
-    reliably (5/5 follow-up probe runs still emitted <think>), so
-    ThinkStreamFilter suppresses it from the live chunk stream and
-    strip_think_blocks is the final-pass cleanup. Think-only (empty after
-    filtering) rounds are retried with a fresh call — chain-of-thought is
-    never surfaced as content.
-
-Retry / rate-handling (ported from nvidia.ts):
-    Retryable HTTP:   429, 500, 502, 503, 504
-    Retryable codes:  ECONNRESET, ETIMEDOUT, UND_ERR_CONNECT_TIMEOUT
-    Retryable names:  APIConnectionError, APITimeoutError, ConnectionError
-    Per-call timeout: 55s (Streamlit Cloud caps free apps around 60s)
-    Max attempts:     1 per round (pipeline-level retry handles additional)
-    Backoff:          500ms × attempt
 """
 
 from __future__ import annotations
 
-import json
 import os
-import re
-import time
-import uuid
-from dataclasses import dataclass
-from typing import Callable, List, Optional
+from typing import Callable, Optional
 
-import requests
+from opencode_client import (
+    OPENCODE_GATEWAY as NVIDIA_GATEWAY,  # noqa: F401  (historical name kept)
+    MODEL_MAX_TOKENS_CAP,
+    DEFAULT_MAX_CONTINUATIONS,
+    CONTINUE_USER_PROMPT,  # noqa: F401  (re-exported for legacy callers)
+    OpenCodeResult,
+    is_retryable_error,  # noqa: F401  (re-exported for legacy callers)
+    opencode_chat_stream_controlled,
+    strip_think_blocks,  # noqa: F401  (re-exported for legacy callers)
+    ThinkStreamFilter,  # noqa: F401  (re-exported for legacy callers)
+)
 
-# Historical name kept (module is nvidia_client.py and callers import these
-# constants), but the endpoint is now the OpenCode go gateway — the same one
-# opencode_client.py uses for GLM 5.3. Requests MUST carry the
-# x-opencode-session header (HTTP 400 MissingSessionID without it).
-NVIDIA_GATEWAY = "https://opencode.ai/zen/go/v1/chat/completions"
 NVIDIA_DEFAULT_MODEL = "minimax-m3"
 NVIDIA_DEFAULT_TIMEOUT_S = 55.0
 NVIDIA_DEFAULT_TEMPERATURE = 0.5
 NVIDIA_DEFAULT_TOP_P = 1.0
 
-# minimax-m3 supports up to 131,072 output tokens per call. We cap max_tokens
-# at 16,384 (same cap the TS repos use) so a single call stays fast inside the
-# 55s Streamlit-friendly timeout. The auto-continue loop (below) chains
-# multiple calls to produce longer outputs transparently.
-MODEL_MAX_TOKENS_CAP = 16384
+# Historical alias — the unified client's per-call cap.
+NVIDIA_MODEL_MAX_TOKENS_CAP = MODEL_MAX_TOKENS_CAP
 
-# Max auto-continue rounds when the model returns finish_reason === 'length'.
-# Each round re-calls the model with the partial output appended as an
-# assistant message, asking it to continue. 7 rounds gives 8 total calls
-# × 16,384 tokens = ~131K tokens of effective output capacity.
-DEFAULT_MAX_CONTINUATIONS = 7
-
-# Generic continuation prompt used when the model returns finish_reason:'length'.
-# This does NOT modify the caller's system/user prompts — it's a fixed
-# instruction appended only when a continuation round is needed. Works for
-# both free-form text AND structured output: the model sees its partial
-# output in the assistant message and continues from exactly where it left off.
-CONTINUE_USER_PROMPT = (
-    "Continue your previous response from exactly where you left off. "
-    "Do not repeat any text you have already produced. "
-    "Do not add any preamble, acknowledgements, or summary — "
-    "output only the continuation."
-)
-
-
-@dataclass
-class NvidiaResult:
-    content: str
-    reasoning: str
-    model: str
-    elapsed_ms: int
-    attempts: int
-    # Number of continuation rounds that were triggered (0 if the model
-    # finished in one call).
-    continuations: int
-    # True if the model exhausted all continuations and is STILL truncated.
-    truncated: bool
-
-
-# ─── Retry classification (port of nvidia.ts:52-61) ──────────────────────────
-_RETRYABLE_HTTP = {429, 500, 502, 503, 504}
-_RETRYABLE_CODES = {"ECONNRESET", "ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT"}
-_RETRYABLE_NAMES = {"APIConnectionError", "APITimeoutError", "ConnectionError"}
-
-
-def is_retryable_error(err: Exception) -> bool:
-    """True iff the error is a transient/rate-limit hiccup worth retrying."""
-    status = getattr(err, "status", None) or getattr(err, "status_code", None) or 0
-    if status in _RETRYABLE_HTTP:
-        return True
-    code = getattr(err, "code", None)
-    if code in _RETRYABLE_CODES:
-        return True
-    cls_name = type(err).__name__
-    if cls_name in _RETRYABLE_NAMES:
-        return True
-    msg = (str(err) or "").lower()
-    return any(s in msg for s in ("timeout", "rate limit", "too many requests", "econnreset"))
-
-
-def _new_session_id() -> str:
-    """Per-call UUID required by the OpenCode gateway for session routing."""
-    return str(uuid.uuid4())
-
-
-_THINK_OPEN = "<think>"
-_THINK_CLOSE = "</think>"
-
-
-def _partial_tag_len(s: str, tag: str) -> int:
-    """Length of the longest suffix of `s` that is a proper prefix of `tag`."""
-    max_len = min(len(tag) - 1, len(s))
-    for i in range(max_len, 0, -1):
-        if s.endswith(tag[:i]):
-            return i
-    return 0
-
-
-def strip_think_blocks(text: str) -> str:
-    """Strip MiniMax-style inline chain-of-thought from assembled model output.
-
-    (See ThinkStreamFilter — the stream filter is the primary defense; this
-    is the final-pass cleanup.) An unclosed <think> (truncated mid-reasoning)
-    yields "" — callers treat that as empty content / an empty round.
-    """
-    if "<think>" not in text:
-        return text
-    text = re.sub(r"<think>[\s\S]*?</think>\s*", "", text)
-    text = re.sub(r"<think>[\s\S]*$", "", text)
-    return text.strip()
-
-
-class ThinkStreamFilter:
-    """Stateful stream filter that removes minimax-m3's inline chain-of-thought
-    (<think>...</think>) from the token stream AS IT ARRIVES, so live chunks
-    never show reasoning text. Needed because minimax-m3's reasoning toggle is
-    NOT reliably honored by the gateway (verified live 2026-11-29: 5/5 probe
-    runs still emitted <think>).
-
-    Handles tags split across chunks by holding back a short suffix that
-    could be a partial tag, and swallows the whitespace between </think> and
-    the answer even when it arrives in separate chunks. If the stream ends
-    inside an unterminated <think>, everything held is reasoning and flush()
-    drops it — the empty-round retry then kicks in.
-    """
-
-    def __init__(self, content_parts: List[str], on_chunk: Optional[Callable[[str], None]] = None):
-        self._content_parts = content_parts
-        self._on_chunk = on_chunk
-        self._buf = ""
-        self._in_think = False
-        # True right after a </think> close — swallow leading whitespace.
-        self._swallow_ws = False
-
-    def push(self, text: str) -> None:
-        self._buf += text
-        out: List[str] = []
-        while True:
-            if not self._in_think:
-                if self._swallow_ws:
-                    # Model emits "</think>\n\nanswer" — drop the whitespace
-                    # between the close tag and the answer, even across
-                    # chunk boundaries.
-                    self._buf = self._buf.lstrip()
-                    if not self._buf:
-                        break
-                    self._swallow_ws = False
-                open_idx = self._buf.find(_THINK_OPEN)
-                if open_idx == -1:
-                    hold = _partial_tag_len(self._buf, _THINK_OPEN)
-                    if hold:
-                        out.append(self._buf[:-hold])
-                        self._buf = self._buf[-hold:]
-                    else:
-                        out.append(self._buf)
-                        self._buf = ""
-                    break
-                out.append(self._buf[:open_idx])
-                self._buf = self._buf[open_idx + len(_THINK_OPEN):]
-                self._in_think = True
-            else:
-                close_idx = self._buf.find(_THINK_CLOSE)
-                if close_idx == -1:
-                    hold = _partial_tag_len(self._buf, _THINK_CLOSE)
-                    self._buf = self._buf[-hold:] if hold else ""
-                    break
-                self._buf = self._buf[close_idx + len(_THINK_CLOSE):]
-                self._in_think = False
-                self._swallow_ws = True
-        piece = "".join(out)
-        if piece:
-            self._content_parts.append(piece)
-            if self._on_chunk:
-                self._on_chunk(piece)
-
-    def flush(self) -> str:
-        """Call when the upstream stream ends. Returns final visible text
-        ("" if it was all reasoning)."""
-        rest = "" if (self._in_think or self._swallow_ws) else self._buf
-        self._buf = ""
-        return rest
-def _parse_sse_line(
-    line: str,
-    content_parts: list[str],
-    reasoning_parts: list[str],
-    think_filter: Optional["ThinkStreamFilter"] = None,
-) -> Optional[str]:
-    """Parse one SSE `data: ...` line.
-
-    Returns:
-        'done'        — if the line is [DONE] (stream end sentinel)
-        'length'      — if finish_reason === 'length' (truncated)
-        'stop'        — if finish_reason === 'stop' (natural end)
-        None          — if the line is a delta chunk (content/reasoning appended)
-    """
-    if not line.startswith("data:"):
-        return None
-    payload = line[5:].strip()
-    if payload == "[DONE]":
-        return "done"
-    try:
-        event = json.loads(payload)
-    except json.JSONDecodeError:
-        # Partial JSON across chunks — will be retried on the next read
-        return None
-    choice = (event.get("choices") or [{}])[0]
-    delta = choice.get("delta") or {}
-    if isinstance(delta.get("content"), str) and delta["content"]:
-        if think_filter is not None:
-            # Route through the <think> filter — clean text is appended to
-            # content_parts (and streamed via on_chunk) by the filter itself.
-            think_filter.push(delta["content"])
-        else:
-            content_parts.append(delta["content"])
-    if isinstance(delta.get("reasoning_content"), str):
-        reasoning_parts.append(delta["reasoning_content"])
-    # Capture finish_reason — this is the key field that drives auto-continue.
-    finish_reason = choice.get("finish_reason")
-    if finish_reason:
-        return finish_reason
-    return None
-
-
-def _stream_once(
-    *,
-    messages: list[dict],
-    model: str,
-    api_key: str,
-    temperature: float,
-    top_p: float,
-    max_tokens: int,
-    timeout_s: float,
-    on_log: Optional[Callable[[str], None]] = None,
-    on_chunk: Optional[Callable[[str], None]] = None,
-) -> tuple[list[str], list[str], int, Optional[str]]:
-    """Make a single streaming chat-completion call.
-
-    Returns (content_parts, reasoning_parts, ttfb_ms, finish_reason).
-    Raises requests.HTTPError for non-2xx, requests.exceptions.Timeout on timeout.
-    """
-    # Cap max_tokens at the per-call cap (16,384; minimax-m3 allows 131,072).
-    effective_max_tokens = min(max_tokens, MODEL_MAX_TOKENS_CAP)
-    headers = {
-        "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
-        "Accept": "text/event-stream",
-        # OpenCode go gateway: every request must carry an x-opencode-session
-        # UUID for request routing (HTTP 400 MissingSessionID without it).
-        "x-opencode-session": _new_session_id(),
-    }
-    body = {
-        "model": model,
-        "messages": messages,
-        "max_tokens": effective_max_tokens,
-        "temperature": temperature,
-        "top_p": top_p,
-        "stream": True,
-        # minimax-m3 is a reasoning model with a TOGGLE (catalog metadata:
-        # reasoning {toggle:true}, no effort levels) — reasoning_effort is
-        # IGNORED for it. The toggle turns the chain-of-thought off, but the
-        # gateway does not honor it reliably (5/5 follow-up probe runs still
-        # emitted <think>), so ThinkStreamFilter strips it from the stream
-        # as well. Verified live with real prompts: clean output in ~1-3s,
-        # finish_reason:"stop", zero think text in content.
-        "reasoning": {"enabled": False},
-    }
-    if on_log:
-        on_log(
-            f"[nvidia] start  model={model} max_tokens={effective_max_tokens} "
-            f"temp={temperature} top_p={top_p} timeout={timeout_s}s"
-        )
-
-    t0 = time.time()
-    response = requests.post(
-        NVIDIA_GATEWAY,
-        headers=headers,
-        json=body,
-        stream=True,
-        timeout=timeout_s,
-    )
-    if not response.ok:
-        # Surface status code on the exception so is_retryable_error() can see it
-        err = requests.HTTPError(
-            f"NVIDIA API error ({response.status_code}): {response.text[:300]}",
-            response=response,
-        )
-        err.status = response.status_code  # type: ignore[attr-defined]
-        raise err
-    if response.raw is None:
-        raise RuntimeError("NVIDIA API returned no response body")
-
-    ttfb_ms: Optional[int] = None
-    content_parts: list[str] = []
-    reasoning_parts: list[str] = []
-    finish_reason: Optional[str] = None
-
-    # Filter minimax-m3's inline <think> chain-of-thought out of the LIVE
-    # chunk stream — the reasoning toggle is NOT reliably honored by the
-    # gateway, so without this the raw reasoning would stream to the user
-    # and pollute the accumulated content on every call. The filter appends
-    # clean text to content_parts and fires on_chunk itself (once per clean
-    # piece — the old per-line `content_parts[-1]` re-emit fired duplicates).
-    think_filter = ThinkStreamFilter(content_parts, on_chunk)
-
-    for raw_line in response.iter_lines(decode_unicode=True):
-        if raw_line is None:
-            continue
-        if ttfb_ms is None:
-            ttfb_ms = int((time.time() - t0) * 1000)
-        line = raw_line.strip()
-        if not line or not line.startswith("data:"):
-            continue
-        result = _parse_sse_line(line, content_parts, reasoning_parts, think_filter)
-        if result == "done":
-            break
-        elif result and result != "stop":
-            # finish_reason captured (e.g. 'length', 'content_filter')
-            finish_reason = result
-
-    # Flush the think filter — returns any held-back visible text (e.g. a
-    # partial-tag suffix). An unterminated <think> yields "".
-    tail = think_filter.flush()
-    if tail:
-        content_parts.append(tail)
-        if on_chunk:
-            on_chunk(tail)
-
-    # NOTE: we deliberately do NOT fall back to emitting reasoning as content
-    # (the old gpt-oss behavior). Dumping the model's chain-of-thought into
-    # the output is worse than failing loudly — think-only/empty rounds are
-    # retried by nvidia_chat_stream_controlled instead (see the empty-round
-    # logic below).
-
-    return content_parts, reasoning_parts, ttfb_ms or 0, finish_reason
+# Historical result type — same fields as OpenCodeResult (content, reasoning,
+# model, elapsed_ms, attempts, continuations, truncated).
+NvidiaResult = OpenCodeResult
 
 
 def nvidia_chat_stream_controlled(
@@ -402,32 +66,18 @@ def nvidia_chat_stream_controlled(
     on_log: Optional[Callable[[str], None]] = None,
     on_chunk: Optional[Callable[[str], None]] = None,
 ) -> NvidiaResult:
-    """Controlled, logged, time-bounded chat completion with retry + auto-continue.
+    """Controlled, logged, time-bounded chat completion — MiniMax M3 flavor.
 
-    Mirrors nvidiaChatCompletion from ax-translator/src/lib/nvidia-client.ts.
-    Returns NvidiaResult with full content + reasoning + timing metadata.
-
-    Auto-continue behavior:
-        When the model returns `finish_reason: "length"`, it means the output
-        was truncated at max_tokens mid-generation. Instead of returning a
-        truncated response, we automatically send another call with the partial
-        output appended as an assistant message + a generic "continue from
-        where you left off" user prompt, then concatenate. The caller sees
-        continuous content with no visible boundary between the original call
-        and continuation(s). Capped at max_continuations (default 7) to
-        achieve ~131K tokens of effective output capacity with minimax-m3's
-        16,384-token per-call cap.
+    Pure delegation to the unified opencode_chat_stream_controlled: MiniMax
+    M3 behaves IDENTICALLY to GLM 5.3 (same streaming, retry, auto-continue,
+    <think> filtering); only the model name and the reasoning field shape
+    (reasoning:{enabled:false} vs reasoning_effort:'low') differ, and the
+    unified client handles that automatically from the model name.
     """
-    # MiniMax M3 rides the OpenCode gateway — prefer OPENCODE_API_KEY, fall
-    # back to the legacy NVIDIA_NIM_API_KEY for older deployments.
+    # Legacy key resolution: prefer OPENCODE_API_KEY, fall back to the
+    # historical NVIDIA_NIM_API_KEY for older deployments.
     api_key = api_key or os.getenv("OPENCODE_API_KEY", "") or os.getenv("NVIDIA_NIM_API_KEY", "")
-    if not api_key:
-        raise RuntimeError(
-            "OPENCODE_API_KEY env var is not set (legacy NVIDIA_NIM_API_KEY also "
-            "accepted). Add the key in the Streamlit sidebar."
-        )
     model = model or NVIDIA_DEFAULT_MODEL
-    call_start = time.time()
 
     # Strip a litellm provider prefix if a caller still passes one (legacy
     # "nvidia_nim/..." values from the gpt-oss days) — we call the gateway
@@ -435,187 +85,28 @@ def nvidia_chat_stream_controlled(
     if model.startswith("nvidia_nim/"):
         model = model[len("nvidia_nim/"):]
 
-    if on_log:
-        on_log(
-            f"[nvidia] start  model={model} max_tokens={min(max_tokens, MODEL_MAX_TOKENS_CAP)} "
-            f"temp={temperature} timeout={timeout_s}s max_continuations={max_continuations}"
-        )
-
-    # Accumulate across the original call + any continuation rounds.
-    full_content_parts: list[str] = []
-    full_reasoning_parts: list[str] = []
-    attempts_used = 0
-    continuations = 0
-    still_truncated = False
-    last_err: Optional[Exception] = None
-
-    # The messages array may grow across continuation rounds: each round
-    # appends the assistant's partial output + the generic continue prompt.
-    round_messages = list(messages)
-
-    # Loop: original call (round 0) + up to max_continuations continuation rounds.
-    for round_idx in range(max_continuations + 1):
-        round_content_parts: list[str] = []
-        round_reasoning_parts: list[str] = []
-        round_finish_reason: Optional[str] = None
-        round_success = False
-
-        # ─── Per-round retry loop (handles transient errors) ───────────
-        for attempt in range(1, max_retries + 1):
-            try:
-                content_parts, reasoning_parts, ttfb_ms, finish_reason = _stream_once(
-                    messages=round_messages,
-                    model=model,
-                    api_key=api_key,
-                    temperature=temperature,
-                    top_p=top_p,
-                    max_tokens=max_tokens,
-                    timeout_s=timeout_s,
-                    on_log=on_log,
-                    on_chunk=on_chunk,
-                )
-                attempts_used += 1
-                round_content_parts = content_parts
-                round_reasoning_parts = reasoning_parts
-                round_finish_reason = finish_reason
-                round_success = True
-
-                elapsed_ms = int((time.time() - call_start) * 1000)
-                round_content = "".join(round_content_parts)
-                total_so_far = len("".join(full_content_parts)) + len(round_content)
-                if on_log:
-                    on_log(
-                        f"[nvidia] round={round_idx} done  ttfb={ttfb_ms}ms "
-                        f"elapsed={elapsed_ms}ms content_chars={len(round_content)} "
-                        f"(total={total_so_far}) finish_reason={round_finish_reason or 'n/a'}"
-                    )
-                break  # success — exit retry loop, move to continuation check
-            except Exception as e:
-                elapsed_ms = int((time.time() - call_start) * 1000)
-                last_err = e
-                err_name = type(e).__name__
-                if err_name == "Timeout" or "timeout" in str(e).lower():
-                    if on_log:
-                        on_log(f"[nvidia] TIMEOUT round={round_idx} attempt={attempt} after {timeout_s}s")
-                else:
-                    if on_log:
-                        on_log(
-                            f"[nvidia] ERROR round={round_idx} attempt={attempt} after {elapsed_ms}ms: "
-                            f"{err_name}: {str(e)[:200]}"
-                        )
-                # Non-retryable errors surface immediately.
-                if not is_retryable_error(e):
-                    if round_idx == 0:
-                        raise  # no content at all — surface the error
-                    break  # we have partial content — fall through to truncated return
-                if attempt < max_retries:
-                    backoff_ms = 500 * attempt
-                    if on_log:
-                        on_log(f"[nvidia] retry backing off {backoff_ms}ms before attempt {attempt + 1}")
-                    time.sleep(backoff_ms / 1000)
-
-        if not round_success:
-            # Round failed — if this is round 0, throw the error (no content at all).
-            # If we already have partial content from earlier rounds, return it
-            # with truncated=True so the caller knows the output is incomplete.
-            if round_idx == 0:
-                elapsed_ms = int((time.time() - call_start) * 1000)
-                raise RuntimeError(
-                    f"NVIDIA call failed after {max_retries} attempts ({elapsed_ms}ms): "
-                    f"{type(last_err).__name__ if last_err else 'unknown'}: {last_err}"
-                )
-            still_truncated = True
-            if on_log:
-                on_log(f"[nvidia] TRUNCATED at round {round_idx} — upstream error after {continuations} continuation(s)")
-            break
-
-        # Accumulate content/reasoning across rounds.
-        full_content_parts.extend(round_content_parts)
-        full_reasoning_parts.extend(round_reasoning_parts)
-
-        round_content = "".join(round_content_parts)
-
-        # minimax-m3 occasionally emits ONLY chain-of-thought (a <think>
-        # block the filter stripped → empty content) when the reasoning
-        # toggle is not honored. That is not something to "continue" —
-        # there is no partial output to resume from. Retry with a fresh
-        # call while rounds remain (mirrors the TS clients' empty-round
-        # retry); chain-of-thought is never surfaced as content.
-        if not round_content and round_idx < max_continuations:
-            if on_log:
-                on_log(
-                    f"[nvidia] empty/think-only round={round_idx} "
-                    f"(reasoning_chars={len(''.join(round_reasoning_parts))}, "
-                    f"finish_reason={round_finish_reason or 'n/a'}) — retrying with a fresh call"
-                )
-            continue
-
-        if round_finish_reason != "length":
-            # Model finished naturally — no continuation needed.
-            still_truncated = False
-            break
-
-        # finish_reason === 'length' → output was truncated.
-        # If we have continuation budget left, append the partial output as
-        # an assistant message + the generic continue prompt, and loop again.
-        if round_idx >= max_continuations or not round_content:
-            still_truncated = True
-            if on_log:
-                on_log(
-                    f"[nvidia] TRUNCATED after {round_idx + 1} round(s) — "
-                    f"exhausted max_continuations={max_continuations}. Output ends mid-structure."
-                )
-            break
-
-        continuations += 1
-        total_chars = len("".join(full_content_parts))
-        if on_log:
-            on_log(
-                f"[nvidia] continue  round={round_idx + 1}/{max_continuations} — "
-                f"model hit max_tokens, resuming from char {total_chars}"
-            )
-
-        # Build the next round's messages: original + assistant's partial + continue prompt.
-        round_messages = list(messages) + [
-            {"role": "assistant", "content": round_content},
-            {"role": "user", "content": CONTINUE_USER_PROMPT},
-        ]
-
-    full_content = "".join(full_content_parts)
-    full_reasoning = "".join(full_reasoning_parts)
-
-    if not full_content:
-        elapsed_ms = int((time.time() - call_start) * 1000)
-        raise RuntimeError(
-            f"MiniMax M3 produced no content after {attempts_used} attempt(s) "
-            f"({elapsed_ms}ms, reasoning_chars={len(full_reasoning)}): "
-            f"{type(last_err).__name__ if last_err else 'unknown'}: {last_err}"
-        )
-
-    elapsed_ms = int((time.time() - call_start) * 1000)
-    if on_log:
-        on_log(
-            f"[nvidia] done   elapsed={elapsed_ms}ms content_chars={len(full_content)} "
-            f"reasoning_chars={len(full_reasoning)} attempts={attempts_used} "
-            f"continuations={continuations} truncated={still_truncated}"
-        )
-
-    return NvidiaResult(
-        content=full_content,
-        reasoning=full_reasoning,
+    return opencode_chat_stream_controlled(
+        messages=messages,
+        api_key=api_key,
         model=model,
-        elapsed_ms=elapsed_ms,
-        attempts=attempts_used,
-        continuations=continuations,
-        truncated=still_truncated,
+        temperature=temperature,
+        top_p=top_p,
+        max_tokens=max_tokens,
+        timeout_s=timeout_s,
+        max_retries=max_retries,
+        max_continuations=max_continuations,
+        on_log=on_log,
+        on_chunk=on_chunk,
     )
 
 
 __all__ = [
     "NVIDIA_GATEWAY",
     "NVIDIA_DEFAULT_MODEL",
+    "NVIDIA_MODEL_MAX_TOKENS_CAP",
     "MODEL_MAX_TOKENS_CAP",
     "DEFAULT_MAX_CONTINUATIONS",
+    "CONTINUE_USER_PROMPT",
     "NvidiaResult",
     "is_retryable_error",
     "nvidia_chat_stream_controlled",

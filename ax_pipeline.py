@@ -1,9 +1,9 @@
 """
 AX DSPy quality gate — ported from atomic-graph-opencode (the "Bible"
 AX DSPy reference implementation), serving this repo's output: the Streamlit
-Scene → Prompt / PRD generator running on MiniMax M3 (OpenCode gateway,
-16,384-token cap + auto-continue + inline <think> filtering) and OpenCode
-(GLM 5.3) transports.
+Scene → Prompt / PRD generator running on a single unified OpenCode gateway
+client (GLM 5.3 default / MiniMax M3 toggle — identical call path, 16,384-
+token cap + auto-continue + inline <think> filtering for both).
 
 The Bible pipeline is: EXTRACT → LINK → VALIDATE → REFINE with a
 validate → refine loop gated by a 0.75 threshold. This module provides the
@@ -54,13 +54,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional
 
-from nvidia_client import (
-    nvidia_chat_stream_controlled as _nvidia_chat,
-    MODEL_MAX_TOKENS_CAP as _NVIDIA_MODEL_MAX_TOKENS,
-)
 from opencode_client import (
     opencode_chat_stream_controlled as _opencode_chat,
 )
+# NOTE: both providers (GLM 5.3 / MiniMax M3) ride the SAME unified OpenCode
+# client — nvidia_client.py is a thin back-compat shim over opencode_client.py
+# and is no longer imported here.
 
 # ─── Constants (from atomic-graph-opencode) ──────────────────────────────────
 
@@ -763,42 +762,30 @@ def score_to_100(score: float) -> int:
 
 
 def make_call_llm(provider: str, api_key: str, model: str) -> Callable[..., str]:
-    """Build the gate's single LLM entry point on top of this repo's
-    existing streaming clients (same transports the app already uses).
+    """Build the gate's single LLM entry point on top of the repo's unified
+    OpenCode gateway client (the GLM 5.3 reference transport).
 
-    - MiniMax M3: per-call 16,384-token cap + auto-continue chaining — the
-      Bible's stage-based max_tokens values (up to 8192) are safe.
-    - OpenCode: direct gateway call (GLM 5.3, reasoning_effort=low).
+    Both providers (GLM 5.3 / MiniMax M3) ride the EXACT same call path —
+    identical streaming, retry, auto-continue chaining and inline <think>
+    filtering; only the model name differs. The Bible's stage-based
+    max_tokens values (up to 8192) are safe: the unified client caps each
+    call at 16,384 tokens and auto-continues on finish_reason:'length'.
+    The `provider` argument is kept for call-site compatibility (it only
+    feeds the model selection upstream); it no longer selects a transport.
     """
-    if provider == "OpenCode (GLM 5.3)":
-        def call_llm(system_prompt: str, user_content: str,
-                     max_tokens: Optional[int] = None, temperature: float = 0.3) -> str:
-            result = _opencode_chat(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-                api_key=api_key,
-                model=model,
-                max_tokens=max_tokens if max_tokens is not None else 8192,
-                temperature=temperature,
-            )
-            return result.content
-    else:
-        def call_llm(system_prompt: str, user_content: str,
-                     max_tokens: Optional[int] = None, temperature: float = 0.3) -> str:
-            result = _nvidia_chat(
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_content},
-                ],
-                api_key=api_key,
-                model=model,
-                max_tokens=max_tokens if max_tokens is not None else _NVIDIA_MODEL_MAX_TOKENS,
-                temperature=temperature,
-                top_p=1.0,
-            )
-            return result.content
+    def call_llm(system_prompt: str, user_content: str,
+                 max_tokens: Optional[int] = None, temperature: float = 0.3) -> str:
+        result = _opencode_chat(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            api_key=api_key,
+            model=model,
+            max_tokens=max_tokens if max_tokens is not None else 8192,
+            temperature=temperature,
+        )
+        return result.content
 
     return call_llm
 

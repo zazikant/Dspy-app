@@ -8,12 +8,10 @@ from opencode_client import (
     opencode_chat_stream_controlled as _opencode_chat,
     OPENCODE_DEFAULT_MODEL as _OPENCODE_DEFAULT_MODEL,
 )
-from nvidia_client import (
-    nvidia_chat_stream_controlled as _nvidia_chat,
-    NVIDIA_DEFAULT_MODEL as _NVIDIA_DEFAULT_MODEL,
-    MODEL_MAX_TOKENS_CAP as _NVIDIA_MODEL_MAX_TOKENS,
-    DEFAULT_MAX_CONTINUATIONS as _NVIDIA_MAX_CONTINUATIONS,
-)
+# NOTE: nvidia_client.py is now a thin back-compat shim over opencode_client.py.
+# BOTH providers (GLM 5.3 / MiniMax M3) go through the SAME unified client —
+# identical streaming, retry, auto-continue and <think> filtering; the provider
+# toggle below only changes the model name.
 from ax_pipeline import (
     make_call_llm,
     run_quality_gate,
@@ -104,79 +102,71 @@ with st.sidebar:
     st.markdown("### 🔌 Provider")
     provider = st.radio(
         "Select Provider",
-        options=["MiniMax M3 (OpenCode)", "OpenCode (GLM 5.3)"],
+        options=["OpenCode (GLM 5.3)", "MiniMax M3 (OpenCode)"],
         index=0,
-        help="MiniMax M3: reasoning model via the opencode.ai gateway with auto-continue (up to ~128k output via chained calls, inline <think> filtered). OpenCode: GLM 5.3 via the same gateway, thinking model."
+        help="GLM 5.3 (default, thinking model) and MiniMax M3 (reasoning model) both ride the SAME unified OpenCode client — identical streaming, retry, auto-continue (~131k output via chained calls) and inline <think> filtering. Toggling only switches the model name; the same OpenCode API key works for both."
     )
 
-    if provider == "MiniMax M3 (OpenCode)":
-        # MiniMax M3 rides the same opencode.ai gateway as GLM 5.3 — the same
-        # OpenCode API key works for both. (Legacy deployments that only set
-        # NVIDIA_NIM_API_KEY still work: the client falls back to it.)
-        minimax_key_input = st.text_input(
-            "OpenCode API Key",
-            type="password",
-            value=os.getenv("OPENCODE_API_KEY", ""),
-            help="MiniMax M3 uses the opencode.ai gateway — paste your OpenCode API key (same key as the GLM 5.3 provider). Get one at https://opencode.ai/"
-        )
-        if st.button("✅ Apply OpenCode Key", type="primary", use_container_width=True):
-            if minimax_key_input.strip():
-                os.environ["OPENCODE_API_KEY"] = minimax_key_input.strip()
-                st.cache_resource.clear()
-                st.success("✅ OpenCode Key applied")
-                st.rerun()
-            else:
-                st.error("Please enter your OpenCode API key.")
-        opencode_key_input = ""
-
-        nvidia_model_options = {
-            "MiniMax M3 (auto-continue, default)": "minimax-m3",
-            "Custom Model": "custom",
-        }
-        selected_model_label = st.selectbox(
-            "Select MiniMax M3 Model",
-            options=list(nvidia_model_options.keys()),
-            index=0,
-            help="MiniMax M3 is a reasoning model with a toggle (reasoning:{enabled:false}); its inline <think> chain-of-thought is filtered from the stream. A 16,384-token per-call cap + auto-continue chains up to 8 calls for ~128k tokens of effective output capacity."
-        )
-        if selected_model_label == "Custom Model":
-            model_name = st.text_input("Custom Model Name", value="minimax-m3")
+    # ─── Shared OpenCode API key ────────────────────────────────
+    # BOTH providers (GLM 5.3 / MiniMax M3) ride the same opencode.ai
+    # gateway — the exact same key and the exact same unified client.
+    # (Legacy deployments that only set NVIDIA_NIM_API_KEY still work:
+    # the client falls back to it.)
+    opencode_key_input = st.text_input(
+        "OpenCode API Key",
+        type="password",
+        value=os.getenv("OPENCODE_API_KEY", ""),
+        help="Both GLM 5.3 and MiniMax M3 use the opencode.ai gateway — one key works for both providers. Get one at https://opencode.ai/"
+    )
+    if st.button("✅ Apply OpenCode Key", type="primary", use_container_width=True):
+        if opencode_key_input.strip():
+            os.environ["OPENCODE_API_KEY"] = opencode_key_input.strip()
+            st.cache_resource.clear()
+            st.success("✅ OpenCode Key applied")
+            st.rerun()
         else:
-            model_name = nvidia_model_options[selected_model_label]
-        st.caption("⚡ 16,384 tokens/call × 8 rounds (auto-continue) = ~128K output · minimax-m3 via opencode.ai gateway")
-    else:
-        # OpenCode (GLM 5.3)
-        minimax_key_input = ""
-        opencode_key_input = st.text_input(
-            "OpenCode API Key",
-            type="password",
-            value=os.getenv("OPENCODE_API_KEY", ""),
-            help="Paste your OpenCode API key here. Get one at https://opencode.ai/"
-        )
-        if st.button("✅ Apply OpenCode Key", type="primary", use_container_width=True):
-            if opencode_key_input.strip():
-                os.environ["OPENCODE_API_KEY"] = opencode_key_input.strip()
-                st.cache_resource.clear()
-                st.success("✅ OpenCode Key applied")
-                st.rerun()
-            else:
-                st.error("Please enter your OpenCode API key.")
+            st.error("Please enter your OpenCode API key.")
 
-        opencode_model_options = {
+    # ─── Per-provider model picker (toggle = model name only) ───
+    if provider == "OpenCode (GLM 5.3)":
+        model_options = {
             "GLM 5.3 (thinking, reasoning_effort=low)": "glm-5.3",
             "Custom Model": "custom",
         }
-        selected_model_label = st.selectbox(
-            "Select OpenCode Model",
-            options=list(opencode_model_options.keys()),
-            index=0,
-            help="GLM 5.3 is a thinking model — the opencode gateway requires reasoning_effort='low'."
+        _model_select_label = "Select OpenCode Model"
+        _model_select_help = (
+            "GLM 5.3 is a thinking model — the opencode gateway requires "
+            "reasoning_effort='low' (sent automatically by the unified client). "
+            "Auto-continue chains calls past the 16,384-token per-call cap."
         )
-        if selected_model_label == "Custom Model":
-            model_name = st.text_input("Custom Model Name", value="glm-5.3")
-        else:
-            model_name = opencode_model_options[selected_model_label]
-        st.caption("🧠 GLM 5.3 thinking model via opencode.ai gateway · reasoning_effort=low")
+        _custom_default = "glm-5.3"
+        _caption = "🧠 GLM 5.3 thinking model via opencode.ai gateway · reasoning_effort=low · auto-continue"
+    else:
+        # MiniMax M3 — identical call path to GLM 5.3, only the model differs.
+        model_options = {
+            "MiniMax M3 (identical to GLM path)": "minimax-m3",
+            "Custom Model": "custom",
+        }
+        _model_select_label = "Select MiniMax M3 Model"
+        _model_select_help = (
+            "MiniMax M3 now rides the EXACT same unified client and call path "
+            "as GLM 5.3 — identical streaming, retry, auto-continue and inline "
+            "<think> filtering; only the model name differs. Its inline "
+            "chain-of-thought is filtered from the stream."
+        )
+        _custom_default = "minimax-m3"
+        _caption = "🧠 MiniMax M3 via opencode.ai gateway — identical behavior to GLM 5.3 · toggle anytime"
+    selected_model_label = st.selectbox(
+        _model_select_label,
+        options=list(model_options.keys()),
+        index=0,
+        help=_model_select_help,
+    )
+    if selected_model_label == "Custom Model":
+        model_name = st.text_input("Custom Model Name", value=_custom_default)
+    else:
+        model_name = model_options[selected_model_label]
+    st.caption(_caption)
 
     if st.button("✅ Apply Model", type="primary", use_container_width=True):
         st.cache_resource.clear()
@@ -217,7 +207,7 @@ elif is_prd_exhaustive:
         "No token limits. Every node, every edge, every interface contract written in full. "
         "The Architecture Graveyard grows without bound. "
         "Designed for any architecture — microservices, agent pipelines, event-driven systems, ETL, web apps, and more. "
-        "**Requires MiniMax M3 (auto-continue).** Each Grok round expands depth — nothing is summarised, everything is spelled out."
+        "**Works with both providers — auto-continue chains calls past the per-call cap.** Each Grok round expands depth — nothing is summarised, everything is spelled out."
     )
 else:
     st.title("🎨 Scene to Image Prompt Generator")
@@ -232,14 +222,12 @@ else:
 #
 # Returns: (run_fn, module_or_None, load_error)
 #   - run_fn(user_input: str) -> str   — the unified callable the UI uses
-#   - module_or_None                  — the dspy module (NVIDIA only), for debugging
+#   - module_or_None                  — the dspy module (unused; both providers bypass dspy.LM)
 #   - load_error: str | None          — set if init failed
 def get_generator(module_type: str, model_name: str, mode: str, api_key: str, provider: str):
     if not api_key:
         # Caller checks `if run_fn is None` and surfaces `load_error` to the UI.
         return None, None, "No API key set."
-
-    is_opencode = provider == "OpenCode (GLM 5.3)"
 
     try:
         # ── IMAGE SIGNATURE ─────────────────────────────
@@ -493,15 +481,18 @@ ABSOLUTE RULES
             return None, None, f"Unknown mode: {mode}"
 
         # ── Build the unified run_fn ──────────────────────
-        # Both MiniMax M3 and OpenCode now bypass dspy.LM and use raw streaming
-        # clients directly. This gives us full control over finish_reason capture
-        # and auto-continue on truncation — dspy.LM hides the raw HTTP layer and
-        # doesn't expose finish_reason, so auto-continue is impossible through it.
+        # Both providers (GLM 5.3 / MiniMax M3) bypass dspy.LM and use the SAME
+        # unified raw streaming client (opencode_client.py). This gives us full
+        # control over finish_reason capture and auto-continue on truncation —
+        # dspy.LM hides the raw HTTP layer and doesn't expose finish_reason, so
+        # auto-continue is impossible through it.
         #
         # The DSPy signatures above are still used to DEFINE the system prompt
-        # (via sig.__doc__), but the actual LLM call is made by nvidia_client.py
-        # or opencode_client.py — both of which capture finish_reason from the
-        # SSE stream and auto-continue when the model hits max_tokens.
+        # (via sig.__doc__), but the actual LLM call is made by the unified
+        # opencode_client — one identical call path for both providers; only
+        # model_name differs. It captures finish_reason from the SSE stream,
+        # auto-continues when the model hits max_tokens (16,384/call cap × 8
+        # rounds ≈ 131K output) and filters inline <think> chain-of-thought.
         system_prompt = (sig.__doc__ or "").strip()
         if module_type == "ChainOfThought":
             # Inject an explicit CoT prefix so the model reasons before answering.
@@ -513,45 +504,26 @@ ABSOLUTE RULES
                 "format the system prompt specifies.\n\n" + system_prompt
             )
 
-        if is_opencode:
-            def run_fn(user_input: str) -> str:
-                """Direct OpenCode call — no dspy, no litellm, no RLock."""
-                result = _opencode_chat(
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_input},
-                    ],
-                    api_key=api_key,
-                    model=model_name,
-                    max_tokens=8192,
-                    temperature=0.7,
-                )
-                return result.content
+        def run_fn(user_input: str) -> str:
+            """Unified OpenCode call — same path for GLM 5.3 and MiniMax M3.
 
-            return run_fn, None, None
-        else:
-            # MiniMax M3: raw streaming client with auto-continue.
-            # The per-call cap is 16,384 tokens (MODEL_MAX_TOKENS_CAP);
-            # nvidia_client.py auto-continues up to 7 times (8 total calls)
-            # when finish_reason === 'length', producing up to ~128K tokens
-            # of output. Its inline <think> chain-of-thought is filtered
-            # from the stream, so run_fn returns clean text only.
-            def run_fn(user_input: str) -> str:
-                """Direct NVIDIA call — raw streaming with auto-continue."""
-                result = _nvidia_chat(
-                    messages=[
-                        {"role": "system", "content": system_prompt},
-                        {"role": "user", "content": user_input},
-                    ],
-                    api_key=api_key,
-                    model=model_name,
-                    max_tokens=_NVIDIA_MODEL_MAX_TOKENS,
-                    temperature=0.5,
-                    top_p=1.0,
-                )
-                return result.content
+            No dspy, no litellm, no RLock. The unified client auto-continues
+            on finish_reason:'length' (up to 8 calls ≈ 131K output tokens)
+            and filters inline <think> chain-of-thought, so run_fn returns
+            clean text only — for BOTH providers."""
+            result = _opencode_chat(
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_input},
+                ],
+                api_key=api_key,
+                model=model_name,
+                max_tokens=8192,
+                temperature=0.7,
+            )
+            return result.content
 
-            return run_fn, None, None
+        return run_fn, None, None
     except Exception as e:
         return None, None, str(e)
 
@@ -904,13 +876,11 @@ Focus solely on: what to add, what to kill, what to confirm, what to challenge.
     except Exception as e:
         return None, None, str(e)
 
-# Pass provider + API key into cache key so any change busts the cache
-if provider == "OpenCode (GLM 5.3)":
-    _api_key = os.getenv("OPENCODE_API_KEY", "")
-else:
-    # MiniMax M3 rides the same OpenCode gateway — same key. Fall back to the
-    # legacy NVIDIA_NIM_API_KEY env var for deployments that predate the move.
-    _api_key = os.getenv("OPENCODE_API_KEY", "") or os.getenv("NVIDIA_NIM_API_KEY", "")
+# Pass provider + API key into cache key so any change busts the cache.
+# Both providers ride the same OpenCode gateway — same key. The legacy
+# NVIDIA_NIM_API_KEY env var is accepted as a fallback for deployments
+# that predate the move.
+_api_key = os.getenv("OPENCODE_API_KEY", "") or os.getenv("NVIDIA_NIM_API_KEY", "")
 run_fn, generator, load_error = get_generator(
     module_type,
     model_name,
@@ -1131,7 +1101,8 @@ if is_prd_mode or is_prd_exhaustive:
             "The generator produces a **fully exhaustive PRD**: every component named and described, "
             "every flow and decision mapped, full data schemas and interface contracts, and an Architecture Graveyard "
             "that only grows. Each Grok round makes the document **longer and more precise** — nothing is summarised, "
-            "nothing is dropped. Recommended with MiniMax M3 (auto-continue) for the full output budget."
+            "nothing is dropped. Auto-continue chains calls past the per-call cap — "
+            "works with both providers (GLM 5.3 / MiniMax M3) for the full output budget."
         )
     else:
         st.markdown(
@@ -1174,10 +1145,8 @@ with col1:
     else:
         btn_label = "✨ Generate Initial Prompt (v1)"
     if st.button(btn_label, type="primary", use_container_width=True):
-        if provider == "OpenCode (GLM 5.3)" and not os.getenv("OPENCODE_API_KEY"):
+        if not (os.getenv("OPENCODE_API_KEY") or os.getenv("NVIDIA_NIM_API_KEY")):
             st.error("Please apply OpenCode API key first.")
-        elif provider == "NVIDIA NIM" and not os.getenv("NVIDIA_NIM_API_KEY"):
-            st.error("Please apply NVIDIA NIM API key first.")
         elif not user_input.strip():
             st.error("Please describe your feature / scene!")
         elif run_fn is None:
