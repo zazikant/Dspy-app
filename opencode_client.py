@@ -73,10 +73,24 @@ OPENCODE_DEFAULT_TEMPERATURE = 0.7
 OPENCODE_DEFAULT_MAX_TOKENS = 2048
 OPENCODE_DEFAULT_TOP_P = 1.0
 
-# Per-call output-token cap (MiniMax M3 allows up to 131,072; GLM 5.3 is
-# comfortably served well below this). The auto-continue loop chains
-# multiple calls to produce longer outputs transparently — for BOTH models.
+# Per-call output-token cap. The auto-continue loop chains multiple calls
+# to produce longer outputs transparently — for BOTH model families.
+# FAMILY-AWARE: GLM 5.3 is proven at 16,384/call (PRD modes generate
+# document-scale output through it); MiniMax M3 is proven at 8,192/call
+# (the image/video path). Requesting 16,384 from minimax-m3 is the one
+# parameter combination never exercised successfully — the only difference
+# between MiniMax PRD (broken) and MiniMax image (working) — so each
+# family clamps to its own proven ceiling and the auto-continue chain
+# provides the effective length:
+#   glm-5.3    → 8 × 16,384 ≈ 131K output tokens
+#   minimax-m3 → 8 ×  8,192 ≈  65K output tokens (32k-token specs fit)
 MODEL_MAX_TOKENS_CAP = 16384
+MINIMAX_MAX_TOKENS_CAP = 8192
+
+
+def _max_tokens_cap_for(model: str) -> int:
+    """Family-aware per-call ceiling (glm-* 16,384 / minimax-* 8,192)."""
+    return MINIMAX_MAX_TOKENS_CAP if _is_minimax(model) else MODEL_MAX_TOKENS_CAP
 
 # Max auto-continue rounds when the model returns finish_reason === 'length'.
 # 7 rounds gives 8 total calls × 16,384 tokens = ~131K tokens of effective
@@ -301,9 +315,9 @@ def _stream_once(
     Returns (content_parts, reasoning_parts, ttfb_ms, finish_reason).
     Raises requests.HTTPError for non-2xx, requests.exceptions.Timeout on timeout.
     """
-    # Cap max_tokens at the per-call cap (16,384) — auto-continue handles
-    # anything longer by chaining calls.
-    effective_max_tokens = min(max_tokens, MODEL_MAX_TOKENS_CAP)
+    # Cap max_tokens at the FAMILY per-call cap — auto-continue handles
+    # anything longer by chaining calls (glm-* 16,384 / minimax-* 8,192).
+    effective_max_tokens = min(max_tokens, _max_tokens_cap_for(model))
     session_id = _new_session_id()
     headers = {
         "Content-Type": "application/json",
@@ -642,6 +656,8 @@ __all__ = [
     "OPENCODE_GATEWAY",
     "OPENCODE_DEFAULT_MODEL",
     "MODEL_MAX_TOKENS_CAP",
+    "MINIMAX_MAX_TOKENS_CAP",
+    "_max_tokens_cap_for",
     "DEFAULT_MAX_CONTINUATIONS",
     "CONTINUE_USER_PROMPT",
     "OpenCodeResult",

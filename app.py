@@ -190,6 +190,13 @@ with st.sidebar:
 is_video_mode    = mode == "🎬 Video Scene Prompt"
 is_prd_mode      = mode == "🧠 Software PRD Prompt"
 is_prd_exhaustive = mode == "📐 Exhaustive PRD (32k)"
+is_minimax       = provider == "MiniMax M3 (OpenCode)"
+# MiniMax M3 + PRD modes: the AX gate's strict-JSON validate and
+# document-scale refine rounds are unreliable with MiniMax's reasoning
+# toggle off, and the user opted out of the validate step for this
+# combination. Generation itself still runs on the identical unified
+# client path (auto-continue, think-filtering) — only the gate is off.
+is_minimax_prd   = is_minimax and (is_prd_mode or is_prd_exhaustive)
 is_image_mode    = mode == "🎨 Image Prompt"
 
 if is_video_mode:
@@ -1232,16 +1239,21 @@ with col1:
                     # the raw output untouched.
                     gate = None
                     try:
-                        status.update(label="🔍 AX quality gate: validating…")
-                        gate = run_quality_gate(
-                            output=output,
-                            original_input=user_input.strip(),
-                            mode=mode,
-                            call_llm=call_llm,
-                            on_log=lambda line: status.update(label=f"🔍 {str(line)[:90]}"),
-                            time_budget_s=AX_GATE_TIME_BUDGET_S,
-                        )
-                        output = gate.output
+                        if is_minimax_prd:
+                            # MiniMax M3 + PRD: gate skipped (user opt-out) —
+                            # v1 renders directly, no validate/refine rounds.
+                            status.update(label="🔍 AX gate skipped for MiniMax PRD (validate off)")
+                        else:
+                            status.update(label="🔍 AX quality gate: validating…")
+                            gate = run_quality_gate(
+                                output=output,
+                                original_input=user_input.strip(),
+                                mode=mode,
+                                call_llm=call_llm,
+                                on_log=lambda line: status.update(label=f"🔍 {str(line)[:90]}"),
+                                time_budget_s=AX_GATE_TIME_BUDGET_S,
+                            )
+                            output = gate.output
                     except Exception as gate_err:
                         status.update(label=f"⚠️ AX gate skipped: {str(gate_err)[:80]}")
 
@@ -1415,16 +1427,21 @@ Create the strongest next version. Incorporate all the valuable patterns and ele
                 # same artifact the validator scored on previous rounds.
                 gate = None
                 try:
-                    status.update(label=f"🔍 AX quality gate: validating v{next_v}…")
-                    gate = run_quality_gate(
-                        output=output,
-                        original_input=state["original_input"],
-                        mode=mode,
-                        call_llm=call_llm,
-                        on_log=lambda line: status.update(label=f"🔍 {str(line)[:90]}"),
-                        time_budget_s=AX_GATE_TIME_BUDGET_S,
-                    )
-                    output = gate.output
+                    if is_minimax_prd:
+                        # MiniMax M3 + PRD: gate skipped (user opt-out) —
+                        # the refined vN renders directly, no validate/refine.
+                        status.update(label=f"🔍 AX gate skipped for MiniMax PRD (validate off)")
+                    else:
+                        status.update(label=f"🔍 AX quality gate: validating v{next_v}…")
+                        gate = run_quality_gate(
+                            output=output,
+                            original_input=state["original_input"],
+                            mode=mode,
+                            call_llm=call_llm,
+                            on_log=lambda line: status.update(label=f"🔍 {str(line)[:90]}"),
+                            time_budget_s=AX_GATE_TIME_BUDGET_S,
+                        )
+                        output = gate.output
                 except Exception as gate_err:
                     status.update(label=f"⚠️ AX gate skipped: {str(gate_err)[:80]}")
 
