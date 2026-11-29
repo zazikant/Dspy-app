@@ -1,8 +1,9 @@
 """
 AX DSPy quality gate — ported from atomic-graph-opencode (the "Bible"
 AX DSPy reference implementation), serving this repo's output: the Streamlit
-Scene → Prompt / PRD generator running on NVIDIA NIM (gpt-oss-20b,
-4096-token cap + auto-continue) and OpenCode (GLM 5.3) transports.
+Scene → Prompt / PRD generator running on MiniMax M3 (OpenCode gateway,
+16,384-token cap + auto-continue + inline <think> filtering) and OpenCode
+(GLM 5.3) transports.
 
 The Bible pipeline is: EXTRACT → LINK → VALIDATE → REFINE with a
 validate → refine loop gated by a 0.75 threshold. This module provides the
@@ -765,7 +766,7 @@ def make_call_llm(provider: str, api_key: str, model: str) -> Callable[..., str]
     """Build the gate's single LLM entry point on top of this repo's
     existing streaming clients (same transports the app already uses).
 
-    - NVIDIA NIM: per-call 4096-token cap + auto-continue chaining — the
+    - MiniMax M3: per-call 16,384-token cap + auto-continue chaining — the
       Bible's stage-based max_tokens values (up to 8192) are safe.
     - OpenCode: direct gateway call (GLM 5.3, reasoning_effort=low).
     """

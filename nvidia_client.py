@@ -1,25 +1,45 @@
 """
-NVIDIA NIM LLM client — streaming chat completions with auto-continue on truncation.
+MiniMax M3 LLM client — streaming chat completions with auto-continue on truncation.
 
 Python port of the TypeScript `nvidia-client.ts` pattern from ax-translator /
 google-ads-subagent-vercel / gsap-animation-pipeline. Each call:
-  - Streams the response (chunk-by-chunk) from openai/gpt-oss-20b
+  - Streams the response (chunk-by-chunk) from minimax-m3
   - Has a hard per-call timeout (DEFAULT_TIMEOUT_S)
   - Retries once with backoff on transient failures (429 / 5xx / network)
   - Auto-continues when finish_reason === 'length' — automatically sends another
     call with the partial output appended as an assistant message + a generic
     "continue from where you left off" user prompt, then concatenates.
-    gpt-oss-20b has a 4096-token output limit per call; with 7 continuation
-    rounds (8 total calls × 4096 = 32768 tokens), we achieve ~32K tokens of
-    effective output capacity — the same budget the UI advertises.
+    The per-call cap is 16,384 tokens; with 7 continuation rounds (8 total
+    calls), we achieve ~128K tokens of effective output capacity.
+  - Strips minimax-m3's inline <think> chain-of-thought from the live stream
+    (ThinkStreamFilter) — see below
   - Emits structured log lines via on_log so the Streamlit status widget
     can show progress
 
 Required env vars:
-    NVIDIA_NIM_API_KEY   — your NVIDIA NIM API key (from https://build.nvidia.com/)
+    OPENCODE_API_KEY     — your OpenCode API key (from https://opencode.ai/)
+    NVIDIA_NIM_API_KEY   — legacy fallback; this provider used to call NVIDIA
+                           NIM directly (openai/gpt-oss-20b). It now rides the
+                           OpenCode gateway, so the OpenCode key is preferred.
 
-Gateway: https://integrate.api.nvidia.com/v1/chat/completions
-Model:   openai/gpt-oss-20b (20B params, fast ~2-4s TTFB)
+Gateway: https://opencode.ai/zen/go/v1/chat/completions
+Model:   minimax-m3 (MiniMax M3 reasoning model; replaced gpt-oss-20b 2026-11-29)
+
+Session routing: the gateway requires an `x-opencode-session` header — one
+UUID per streaming call (HTTP 400 MissingSessionID without it).
+
+Model specifics (verified live 2026-11-29):
+    minimax-m3 is a reasoning model with a TOGGLE (catalog metadata:
+    reasoning {toggle:true}, no effort levels) — reasoning_effort is ignored
+    for it. Its chain-of-thought arrives INLINE in content wrapped in
+    <think>...</think> when not disabled; it does NOT use a separate
+    reasoning_content channel like gpt-oss-20b did. The body sends
+    reasoning:{enabled:false}, but the gateway does not honor the toggle
+    reliably (5/5 follow-up probe runs still emitted <think>), so
+    ThinkStreamFilter suppresses it from the live chunk stream and
+    strip_think_blocks is the final-pass cleanup. Think-only (empty after
+    filtering) rounds are retried with a fresh call — chain-of-thought is
+    never surfaced as content.
 
 Retry / rate-handling (ported from nvidia.ts):
     Retryable HTTP:   429, 500, 502, 503, 504
@@ -34,30 +54,34 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
+import uuid
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 import requests
 
-NVIDIA_GATEWAY = "https://integrate.api.nvidia.com/v1/chat/completions"
-NVIDIA_DEFAULT_MODEL = "openai/gpt-oss-20b"
+# Historical name kept (module is nvidia_client.py and callers import these
+# constants), but the endpoint is now the OpenCode go gateway — the same one
+# opencode_client.py uses for GLM 5.3. Requests MUST carry the
+# x-opencode-session header (HTTP 400 MissingSessionID without it).
+NVIDIA_GATEWAY = "https://opencode.ai/zen/go/v1/chat/completions"
+NVIDIA_DEFAULT_MODEL = "minimax-m3"
 NVIDIA_DEFAULT_TIMEOUT_S = 55.0
 NVIDIA_DEFAULT_TEMPERATURE = 0.5
 NVIDIA_DEFAULT_TOP_P = 1.0
 
-# gpt-oss-20b has a hard 4096-token output limit per call. We cap max_tokens
-# at this value regardless of what the caller requests — sending higher values
-# would either be silently clamped by the API or cause a 400 error.
-# The auto-continue loop (below) chains multiple 4096-token calls to produce
-# longer outputs transparently.
-MODEL_MAX_TOKENS_CAP = 4096
+# minimax-m3 supports up to 131,072 output tokens per call. We cap max_tokens
+# at 16,384 (same cap the TS repos use) so a single call stays fast inside the
+# 55s Streamlit-friendly timeout. The auto-continue loop (below) chains
+# multiple calls to produce longer outputs transparently.
+MODEL_MAX_TOKENS_CAP = 16384
 
 # Max auto-continue rounds when the model returns finish_reason === 'length'.
 # Each round re-calls the model with the partial output appended as an
 # assistant message, asking it to continue. 7 rounds gives 8 total calls
-# × 4096 tokens = 32768 tokens of effective output capacity — matching
-# the "32k output" the UI advertises.
+# × 16,384 tokens = ~131K tokens of effective output capacity.
 DEFAULT_MAX_CONTINUATIONS = 7
 
 # Generic continuation prompt used when the model returns finish_reason:'length'.
@@ -108,7 +132,113 @@ def is_retryable_error(err: Exception) -> bool:
     return any(s in msg for s in ("timeout", "rate limit", "too many requests", "econnreset"))
 
 
-def _parse_sse_line(line: str, content_parts: list[str], reasoning_parts: list[str]) -> Optional[str]:
+def _new_session_id() -> str:
+    """Per-call UUID required by the OpenCode gateway for session routing."""
+    return str(uuid.uuid4())
+
+
+_THINK_OPEN = "<think>"
+_THINK_CLOSE = "</think>"
+
+
+def _partial_tag_len(s: str, tag: str) -> int:
+    """Length of the longest suffix of `s` that is a proper prefix of `tag`."""
+    max_len = min(len(tag) - 1, len(s))
+    for i in range(max_len, 0, -1):
+        if s.endswith(tag[:i]):
+            return i
+    return 0
+
+
+def strip_think_blocks(text: str) -> str:
+    """Strip MiniMax-style inline chain-of-thought from assembled model output.
+
+    (See ThinkStreamFilter — the stream filter is the primary defense; this
+    is the final-pass cleanup.) An unclosed <think> (truncated mid-reasoning)
+    yields "" — callers treat that as empty content / an empty round.
+    """
+    if "<think>" not in text:
+        return text
+    text = re.sub(r"<think>[\s\S]*?</think>\s*", "", text)
+    text = re.sub(r"<think>[\s\S]*$", "", text)
+    return text.strip()
+
+
+class ThinkStreamFilter:
+    """Stateful stream filter that removes minimax-m3's inline chain-of-thought
+    (<think>...</think>) from the token stream AS IT ARRIVES, so live chunks
+    never show reasoning text. Needed because minimax-m3's reasoning toggle is
+    NOT reliably honored by the gateway (verified live 2026-11-29: 5/5 probe
+    runs still emitted <think>).
+
+    Handles tags split across chunks by holding back a short suffix that
+    could be a partial tag, and swallows the whitespace between </think> and
+    the answer even when it arrives in separate chunks. If the stream ends
+    inside an unterminated <think>, everything held is reasoning and flush()
+    drops it — the empty-round retry then kicks in.
+    """
+
+    def __init__(self, content_parts: List[str], on_chunk: Optional[Callable[[str], None]] = None):
+        self._content_parts = content_parts
+        self._on_chunk = on_chunk
+        self._buf = ""
+        self._in_think = False
+        # True right after a </think> close — swallow leading whitespace.
+        self._swallow_ws = False
+
+    def push(self, text: str) -> None:
+        self._buf += text
+        out: List[str] = []
+        while True:
+            if not self._in_think:
+                if self._swallow_ws:
+                    # Model emits "</think>\n\nanswer" — drop the whitespace
+                    # between the close tag and the answer, even across
+                    # chunk boundaries.
+                    self._buf = self._buf.lstrip()
+                    if not self._buf:
+                        break
+                    self._swallow_ws = False
+                open_idx = self._buf.find(_THINK_OPEN)
+                if open_idx == -1:
+                    hold = _partial_tag_len(self._buf, _THINK_OPEN)
+                    if hold:
+                        out.append(self._buf[:-hold])
+                        self._buf = self._buf[-hold:]
+                    else:
+                        out.append(self._buf)
+                        self._buf = ""
+                    break
+                out.append(self._buf[:open_idx])
+                self._buf = self._buf[open_idx + len(_THINK_OPEN):]
+                self._in_think = True
+            else:
+                close_idx = self._buf.find(_THINK_CLOSE)
+                if close_idx == -1:
+                    hold = _partial_tag_len(self._buf, _THINK_CLOSE)
+                    self._buf = self._buf[-hold:] if hold else ""
+                    break
+                self._buf = self._buf[close_idx + len(_THINK_CLOSE):]
+                self._in_think = False
+                self._swallow_ws = True
+        piece = "".join(out)
+        if piece:
+            self._content_parts.append(piece)
+            if self._on_chunk:
+                self._on_chunk(piece)
+
+    def flush(self) -> str:
+        """Call when the upstream stream ends. Returns final visible text
+        ("" if it was all reasoning)."""
+        rest = "" if (self._in_think or self._swallow_ws) else self._buf
+        self._buf = ""
+        return rest
+def _parse_sse_line(
+    line: str,
+    content_parts: list[str],
+    reasoning_parts: list[str],
+    think_filter: Optional["ThinkStreamFilter"] = None,
+) -> Optional[str]:
     """Parse one SSE `data: ...` line.
 
     Returns:
@@ -130,7 +260,12 @@ def _parse_sse_line(line: str, content_parts: list[str], reasoning_parts: list[s
     choice = (event.get("choices") or [{}])[0]
     delta = choice.get("delta") or {}
     if isinstance(delta.get("content"), str) and delta["content"]:
-        content_parts.append(delta["content"])
+        if think_filter is not None:
+            # Route through the <think> filter — clean text is appended to
+            # content_parts (and streamed via on_chunk) by the filter itself.
+            think_filter.push(delta["content"])
+        else:
+            content_parts.append(delta["content"])
     if isinstance(delta.get("reasoning_content"), str):
         reasoning_parts.append(delta["reasoning_content"])
     # Capture finish_reason — this is the key field that drives auto-continue.
@@ -157,12 +292,15 @@ def _stream_once(
     Returns (content_parts, reasoning_parts, ttfb_ms, finish_reason).
     Raises requests.HTTPError for non-2xx, requests.exceptions.Timeout on timeout.
     """
-    # Cap max_tokens at the model's hard limit (4096 for gpt-oss-20b).
+    # Cap max_tokens at the per-call cap (16,384; minimax-m3 allows 131,072).
     effective_max_tokens = min(max_tokens, MODEL_MAX_TOKENS_CAP)
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {api_key}",
         "Accept": "text/event-stream",
+        # OpenCode go gateway: every request must carry an x-opencode-session
+        # UUID for request routing (HTTP 400 MissingSessionID without it).
+        "x-opencode-session": _new_session_id(),
     }
     body = {
         "model": model,
@@ -171,11 +309,14 @@ def _stream_once(
         "temperature": temperature,
         "top_p": top_p,
         "stream": True,
-        # gpt-oss-20b is a reasoning model. reasoning_effort:'low' keeps TTFB
-        # fast (~2-4s) while still producing a small reasoning trail for
-        # debugging. NVIDIA's API accepts this param for reasoning models and
-        # silently ignores it for non-reasoning models.
-        "reasoning_effort": "low",
+        # minimax-m3 is a reasoning model with a TOGGLE (catalog metadata:
+        # reasoning {toggle:true}, no effort levels) — reasoning_effort is
+        # IGNORED for it. The toggle turns the chain-of-thought off, but the
+        # gateway does not honor it reliably (5/5 follow-up probe runs still
+        # emitted <think>), so ThinkStreamFilter strips it from the stream
+        # as well. Verified live with real prompts: clean output in ~1-3s,
+        # finish_reason:"stop", zero think text in content.
+        "reasoning": {"enabled": False},
     }
     if on_log:
         on_log(
@@ -207,6 +348,14 @@ def _stream_once(
     reasoning_parts: list[str] = []
     finish_reason: Optional[str] = None
 
+    # Filter minimax-m3's inline <think> chain-of-thought out of the LIVE
+    # chunk stream — the reasoning toggle is NOT reliably honored by the
+    # gateway, so without this the raw reasoning would stream to the user
+    # and pollute the accumulated content on every call. The filter appends
+    # clean text to content_parts and fires on_chunk itself (once per clean
+    # piece — the old per-line `content_parts[-1]` re-emit fired duplicates).
+    think_filter = ThinkStreamFilter(content_parts, on_chunk)
+
     for raw_line in response.iter_lines(decode_unicode=True):
         if raw_line is None:
             continue
@@ -215,24 +364,26 @@ def _stream_once(
         line = raw_line.strip()
         if not line or not line.startswith("data:"):
             continue
-        result = _parse_sse_line(line, content_parts, reasoning_parts)
-        # Fire chunk callback for content deltas (live UI updates)
-        if on_chunk and content_parts:
-            new_chunk = content_parts[-1]
-            on_chunk(new_chunk)
+        result = _parse_sse_line(line, content_parts, reasoning_parts, think_filter)
         if result == "done":
             break
         elif result and result != "stop":
             # finish_reason captured (e.g. 'length', 'content_filter')
             finish_reason = result
 
-    # Reasoning-as-content fallback: if the model returned only
-    # reasoning_content (no content), surface it as content instead of
-    # returning empty.
-    if not content_parts and reasoning_parts:
-        content_parts[:] = ["".join(reasoning_parts)]
+    # Flush the think filter — returns any held-back visible text (e.g. a
+    # partial-tag suffix). An unterminated <think> yields "".
+    tail = think_filter.flush()
+    if tail:
+        content_parts.append(tail)
         if on_chunk:
-            on_chunk(content_parts[0])
+            on_chunk(tail)
+
+    # NOTE: we deliberately do NOT fall back to emitting reasoning as content
+    # (the old gpt-oss behavior). Dumping the model's chain-of-thought into
+    # the output is worse than failing loudly — think-only/empty rounds are
+    # retried by nvidia_chat_stream_controlled instead (see the empty-round
+    # logic below).
 
     return content_parts, reasoning_parts, ttfb_ms or 0, finish_reason
 
@@ -264,19 +415,23 @@ def nvidia_chat_stream_controlled(
         where you left off" user prompt, then concatenate. The caller sees
         continuous content with no visible boundary between the original call
         and continuation(s). Capped at max_continuations (default 7) to
-        achieve ~32K tokens of effective output capacity with gpt-oss-20b's
-        4096-token per-call limit.
+        achieve ~131K tokens of effective output capacity with minimax-m3's
+        16,384-token per-call cap.
     """
-    api_key = api_key or os.getenv("NVIDIA_NIM_API_KEY", "")
+    # MiniMax M3 rides the OpenCode gateway — prefer OPENCODE_API_KEY, fall
+    # back to the legacy NVIDIA_NIM_API_KEY for older deployments.
+    api_key = api_key or os.getenv("OPENCODE_API_KEY", "") or os.getenv("NVIDIA_NIM_API_KEY", "")
     if not api_key:
         raise RuntimeError(
-            "NVIDIA_NIM_API_KEY env var is not set. Add it in the Streamlit sidebar."
+            "OPENCODE_API_KEY env var is not set (legacy NVIDIA_NIM_API_KEY also "
+            "accepted). Add the key in the Streamlit sidebar."
         )
     model = model or NVIDIA_DEFAULT_MODEL
     call_start = time.time()
 
-    # Strip the litellm provider prefix (e.g. "nvidia_nim/openai/gpt-oss-20b"
-    # → "openai/gpt-oss-20b") — we call NVIDIA's API directly, not via litellm.
+    # Strip a litellm provider prefix if a caller still passes one (legacy
+    # "nvidia_nim/..." values from the gpt-oss days) — we call the gateway
+    # directly, not via litellm.
     if model.startswith("nvidia_nim/"):
         model = model[len("nvidia_nim/"):]
 
@@ -378,6 +533,23 @@ def nvidia_chat_stream_controlled(
         full_content_parts.extend(round_content_parts)
         full_reasoning_parts.extend(round_reasoning_parts)
 
+        round_content = "".join(round_content_parts)
+
+        # minimax-m3 occasionally emits ONLY chain-of-thought (a <think>
+        # block the filter stripped → empty content) when the reasoning
+        # toggle is not honored. That is not something to "continue" —
+        # there is no partial output to resume from. Retry with a fresh
+        # call while rounds remain (mirrors the TS clients' empty-round
+        # retry); chain-of-thought is never surfaced as content.
+        if not round_content and round_idx < max_continuations:
+            if on_log:
+                on_log(
+                    f"[nvidia] empty/think-only round={round_idx} "
+                    f"(reasoning_chars={len(''.join(round_reasoning_parts))}, "
+                    f"finish_reason={round_finish_reason or 'n/a'}) — retrying with a fresh call"
+                )
+            continue
+
         if round_finish_reason != "length":
             # Model finished naturally — no continuation needed.
             still_truncated = False
@@ -386,7 +558,6 @@ def nvidia_chat_stream_controlled(
         # finish_reason === 'length' → output was truncated.
         # If we have continuation budget left, append the partial output as
         # an assistant message + the generic continue prompt, and loop again.
-        round_content = "".join(round_content_parts)
         if round_idx >= max_continuations or not round_content:
             still_truncated = True
             if on_log:
@@ -416,7 +587,8 @@ def nvidia_chat_stream_controlled(
     if not full_content:
         elapsed_ms = int((time.time() - call_start) * 1000)
         raise RuntimeError(
-            f"NVIDIA produced no content after {attempts_used} attempt(s) ({elapsed_ms}ms): "
+            f"MiniMax M3 produced no content after {attempts_used} attempt(s) "
+            f"({elapsed_ms}ms, reasoning_chars={len(full_reasoning)}): "
             f"{type(last_err).__name__ if last_err else 'unknown'}: {last_err}"
         )
 
@@ -447,4 +619,6 @@ __all__ = [
     "NvidiaResult",
     "is_retryable_error",
     "nvidia_chat_stream_controlled",
+    "strip_think_blocks",
+    "ThinkStreamFilter",
 ]

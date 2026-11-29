@@ -104,46 +104,49 @@ with st.sidebar:
     st.markdown("### 🔌 Provider")
     provider = st.radio(
         "Select Provider",
-        options=["NVIDIA NIM", "OpenCode (GLM 5.3)"],
+        options=["MiniMax M3 (OpenCode)", "OpenCode (GLM 5.3)"],
         index=0,
-        help="NVIDIA NIM: gpt-oss-20b with auto-continue (up to 32k output via chained calls). OpenCode: GLM 5.3 via opencode.ai gateway, thinking model."
+        help="MiniMax M3: reasoning model via the opencode.ai gateway with auto-continue (up to ~128k output via chained calls, inline <think> filtered). OpenCode: GLM 5.3 via the same gateway, thinking model."
     )
 
-    if provider == "NVIDIA NIM":
-        nvidia_key_input = st.text_input(
-            "NVIDIA NIM API Key",
+    if provider == "MiniMax M3 (OpenCode)":
+        # MiniMax M3 rides the same opencode.ai gateway as GLM 5.3 — the same
+        # OpenCode API key works for both. (Legacy deployments that only set
+        # NVIDIA_NIM_API_KEY still work: the client falls back to it.)
+        minimax_key_input = st.text_input(
+            "OpenCode API Key",
             type="password",
-            value=os.getenv("NVIDIA_NIM_API_KEY", ""),
-            help="Paste your NVIDIA NIM API key here."
+            value=os.getenv("OPENCODE_API_KEY", ""),
+            help="MiniMax M3 uses the opencode.ai gateway — paste your OpenCode API key (same key as the GLM 5.3 provider). Get one at https://opencode.ai/"
         )
-        if st.button("✅ Apply NVIDIA Key", type="primary", use_container_width=True):
-            if nvidia_key_input.strip():
-                os.environ["NVIDIA_NIM_API_KEY"] = nvidia_key_input.strip()
+        if st.button("✅ Apply OpenCode Key", type="primary", use_container_width=True):
+            if minimax_key_input.strip():
+                os.environ["OPENCODE_API_KEY"] = minimax_key_input.strip()
                 st.cache_resource.clear()
-                st.success("✅ NVIDIA Key applied")
+                st.success("✅ OpenCode Key applied")
                 st.rerun()
             else:
-                st.error("Please enter your NVIDIA NIM API key.")
+                st.error("Please enter your OpenCode API key.")
         opencode_key_input = ""
 
         nvidia_model_options = {
-            "GPT OSS 20B (32k output via auto-continue, default)": "nvidia_nim/openai/gpt-oss-20b",
+            "MiniMax M3 (auto-continue, default)": "minimax-m3",
             "Custom Model": "custom",
         }
         selected_model_label = st.selectbox(
-            "Select NVIDIA NIM Model",
+            "Select MiniMax M3 Model",
             options=list(nvidia_model_options.keys()),
             index=0,
-            help="GPT OSS 20B has a 4096-token per-call limit; auto-continue chains up to 8 calls (7 continuations) to achieve ~32k tokens of effective output capacity."
+            help="MiniMax M3 is a reasoning model with a toggle (reasoning:{enabled:false}); its inline <think> chain-of-thought is filtered from the stream. A 16,384-token per-call cap + auto-continue chains up to 8 calls for ~128k tokens of effective output capacity."
         )
         if selected_model_label == "Custom Model":
-            model_name = st.text_input("Custom Model Name", value="nvidia_nim/openai/gpt-oss-20b")
+            model_name = st.text_input("Custom Model Name", value="minimax-m3")
         else:
             model_name = nvidia_model_options[selected_model_label]
-        st.caption("⚡ 4,096 tokens/call × 8 rounds (auto-continue) = ~32K output · openai/gpt-oss-20b")
+        st.caption("⚡ 16,384 tokens/call × 8 rounds (auto-continue) = ~128K output · minimax-m3 via opencode.ai gateway")
     else:
         # OpenCode (GLM 5.3)
-        nvidia_key_input = ""
+        minimax_key_input = ""
         opencode_key_input = st.text_input(
             "OpenCode API Key",
             type="password",
@@ -214,7 +217,7 @@ elif is_prd_exhaustive:
         "No token limits. Every node, every edge, every interface contract written in full. "
         "The Architecture Graveyard grows without bound. "
         "Designed for any architecture — microservices, agent pipelines, event-driven systems, ETL, web apps, and more. "
-        "**Requires NVIDIA NIM (gpt-oss-20b with auto-continue).** Each Grok round expands depth — nothing is summarised, everything is spelled out."
+        "**Requires MiniMax M3 (auto-continue).** Each Grok round expands depth — nothing is summarised, everything is spelled out."
     )
 else:
     st.title("🎨 Scene to Image Prompt Generator")
@@ -490,7 +493,7 @@ ABSOLUTE RULES
             return None, None, f"Unknown mode: {mode}"
 
         # ── Build the unified run_fn ──────────────────────
-        # Both NVIDIA NIM and OpenCode now bypass dspy.LM and use raw streaming
+        # Both MiniMax M3 and OpenCode now bypass dspy.LM and use raw streaming
         # clients directly. This gives us full control over finish_reason capture
         # and auto-continue on truncation — dspy.LM hides the raw HTTP layer and
         # doesn't expose finish_reason, so auto-continue is impossible through it.
@@ -527,11 +530,12 @@ ABSOLUTE RULES
 
             return run_fn, None, None
         else:
-            # NVIDIA NIM: raw streaming client with auto-continue.
-            # gpt-oss-20b has a 4096-token per-call limit; nvidia_client.py
-            # auto-continues up to 7 times (8 total calls × 4096 = ~32K tokens)
-            # when finish_reason === 'length', producing the full 32k output
-            # the UI advertises.
+            # MiniMax M3: raw streaming client with auto-continue.
+            # The per-call cap is 16,384 tokens (MODEL_MAX_TOKENS_CAP);
+            # nvidia_client.py auto-continues up to 7 times (8 total calls)
+            # when finish_reason === 'length', producing up to ~128K tokens
+            # of output. Its inline <think> chain-of-thought is filtered
+            # from the stream, so run_fn returns clean text only.
             def run_fn(user_input: str) -> str:
                 """Direct NVIDIA call — raw streaming with auto-continue."""
                 result = _nvidia_chat(
@@ -904,7 +908,9 @@ Focus solely on: what to add, what to kill, what to confirm, what to challenge.
 if provider == "OpenCode (GLM 5.3)":
     _api_key = os.getenv("OPENCODE_API_KEY", "")
 else:
-    _api_key = os.getenv("NVIDIA_NIM_API_KEY", "")
+    # MiniMax M3 rides the same OpenCode gateway — same key. Fall back to the
+    # legacy NVIDIA_NIM_API_KEY env var for deployments that predate the move.
+    _api_key = os.getenv("OPENCODE_API_KEY", "") or os.getenv("NVIDIA_NIM_API_KEY", "")
 run_fn, generator, load_error = get_generator(
     module_type,
     model_name,
@@ -997,7 +1003,7 @@ def render_output(text, is_prd):
 # Mirrors ax-translator's adaptive backoff strategy (nvidia-client.ts:144-208,
 # page.tsx:727-786) but adapted for dspy.LM's higher-level call interface.
 #
-# Why this exists: NVIDIA NIM enforces per-minute / per-day rate limits.
+# Why this exists: the LLM gateways enforce per-minute / per-day rate limits.
 # Large 32k-output requests are the first to get throttled, and a single 429
 # used to kill the whole Exhaustive PRD round. ax-translator learned this
 # the hard way and solved it with three layered defenses:
@@ -1125,7 +1131,7 @@ if is_prd_mode or is_prd_exhaustive:
             "The generator produces a **fully exhaustive PRD**: every component named and described, "
             "every flow and decision mapped, full data schemas and interface contracts, and an Architecture Graveyard "
             "that only grows. Each Grok round makes the document **longer and more precise** — nothing is summarised, "
-            "nothing is dropped. Recommended with NVIDIA NIM (gpt-oss-20b auto-continue) for the full 32k output budget."
+            "nothing is dropped. Recommended with MiniMax M3 (auto-continue) for the full output budget."
         )
     else:
         st.markdown(
