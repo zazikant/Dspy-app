@@ -1,5 +1,6 @@
 import streamlit as st
 import dspy
+import inspect
 import os
 import re
 import time
@@ -524,14 +525,25 @@ ABSOLUTE RULES
         _is_prd_generation = mode in ("🧠 Software PRD Prompt", "📐 Exhaustive PRD (32k)")
         per_call_max_tokens = 16384 if _is_prd_generation else 8192
         per_call_timeout_s = 600.0 if _is_prd_generation else 55.0
+        # Wall-clock ceiling for the WHOLE auto-continue chain. timeout_s
+        # only bounds the gap BETWEEN stream bytes — a slowly trickling
+        # stream (MiniMax M3's inline reasoning can saturate every round,
+        # each round streaming for minutes) previously had no end: 8 rounds
+        # × minutes = the "under processing, no completion" hang. PRD modes
+        # get a document-scale 900s hard stop; image/video keep 300s. GLM
+        # and healthy MiniMax runs finish far inside both, so working paths
+        # are unaffected — only pathological chains are cut.
+        total_timeout_s = 900.0 if _is_prd_generation else 300.0
 
-        def run_fn(user_input: str) -> str:
+        def run_fn(user_input: str, on_chunk=None, on_log=None) -> str:
             """Unified OpenCode call — same path for GLM 5.3 and MiniMax M3.
 
             No dspy, no litellm, no RLock. The unified client auto-continues
-            on finish_reason:'length' (up to 8 calls ≈ 131K output tokens)
-            and filters inline <think> chain-of-thought, so run_fn returns
-            clean text only — for BOTH providers."""
+            on finish_reason:'length' (chained calls within the wall-clock
+            budget) and filters inline <think> chain-of-thought, so run_fn
+            returns clean text only — for BOTH providers. on_chunk/on_log
+            stream live progress into the caller's st.status box so a long
+            PRD generation never looks like a frozen spinner."""
             result = _opencode_chat(
                 messages=[
                     {"role": "system", "content": system_prompt},
@@ -541,7 +553,10 @@ ABSOLUTE RULES
                 model=model_name,
                 max_tokens=per_call_max_tokens,
                 timeout_s=per_call_timeout_s,
+                total_timeout_s=total_timeout_s,
                 temperature=0.7,
+                on_chunk=on_chunk,
+                on_log=on_log,
             )
             return result.content
 
@@ -1112,12 +1127,52 @@ def call_generator_with_retry(run_fn, user_input, max_retries: int = 3, status=N
     """
     last_err = None
 
+    # Live progress wiring: the unified run_fn accepts on_chunk/on_log and
+    # streams into the status box. Without it, a document-scale PRD
+    # generation (MiniMax M3's inline reasoning can take minutes per round)
+    # looks like a frozen "under processing" spinner with no completion.
+    _accepts_callbacks = False
+    try:
+        _accepts_callbacks = "on_chunk" in inspect.signature(run_fn).parameters
+    except (TypeError, ValueError):
+        pass
+
+    _chars = [0]
+    _last_paint = [0.0]
+
+    def _on_chunk(piece: str) -> None:
+        if not status:
+            return
+        _chars[0] += len(piece or "")
+        now = time.time()
+        if now - _last_paint[0] >= 1.0:  # throttle UI repaints to ~1/s
+            _last_paint[0] = now
+            try:
+                status.update(label=f"✍️ Streaming… {_chars[0]:,} chars")
+            except Exception:
+                pass
+
+    def _on_log(line: str) -> None:
+        if not status:
+            return
+        s = str(line)
+        if any(k in s for k in ("round=", "BUDGET", "TRUNCATED", "TIMEOUT", "ERROR")):
+            try:
+                status.update(label=f"⚙️ {s[:80]}")
+            except Exception:
+                pass
+
     for attempt in range(max_retries + 1):
         attempt_label = f"Attempt {attempt + 1}/{max_retries + 1}"
         if status:
             status.update(label=f"🔄 {attempt_label}…")
         try:
-            output = run_fn(user_input)
+            if _accepts_callbacks:
+                _chars[0] = 0
+                _last_paint[0] = 0.0
+                output = run_fn(user_input, on_chunk=_on_chunk, on_log=_on_log)
+            else:
+                output = run_fn(user_input)
             if is_valid_output(output):
                 if status and attempt > 0:
                     status.update(label=f"✅ Succeeded on {attempt_label}")

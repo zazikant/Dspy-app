@@ -422,6 +422,7 @@ def opencode_chat_stream_controlled(
     top_p: float = OPENCODE_DEFAULT_TOP_P,
     max_tokens: int = OPENCODE_DEFAULT_MAX_TOKENS,
     timeout_s: float = OPENCODE_DEFAULT_TIMEOUT_S,
+    total_timeout_s: Optional[float] = None,
     max_retries: int = 1,
     max_continuations: int = DEFAULT_MAX_CONTINUATIONS,
     on_log: Optional[Callable[[str], None]] = None,
@@ -442,6 +443,16 @@ def opencode_chat_stream_controlled(
         continuous content with no visible boundary between the original call
         and continuation(s). Capped at max_continuations (default 7) to
         achieve ~131K tokens of effective output capacity.
+
+    Wall-clock guard:
+        `timeout_s` bounds only the GAP between stream bytes (requests read
+        timeout), so a slowly trickling stream can run arbitrarily long —
+        and the auto-continue chain multiplies that into an unbounded hang
+        (observed with MiniMax M3 PRD modes: inline reasoning saturates
+        every round, each round streams for minutes, the UI shows "under
+        processing" forever). `total_timeout_s` bounds the WHOLE chain:
+        once expired, no new round starts and everything accumulated so far
+        is returned (truncated=True). None = unbounded (legacy behavior).
 
     The reasoning emitted by either model is accumulated internally but NEVER
     streamed to the user (it's chain-of-thought scratchpad — GLM's via the
@@ -472,6 +483,23 @@ def opencode_chat_stream_controlled(
 
     # Loop: original call (round 0) + up to max_continuations continuation rounds.
     for round_idx in range(max_continuations + 1):
+        # ─── Wall-clock guard (checked before starting each new round) ───
+        # Round 0 always runs; continuations only start while the whole-
+        # chain budget allows. A stalled-but-trickling stream can no longer
+        # hang the caller for an unbounded number of rounds.
+        if (
+            total_timeout_s is not None
+            and round_idx > 0
+            and (time.time() - call_start) >= total_timeout_s
+        ):
+            still_truncated = True
+            if on_log:
+                on_log(
+                    f"[opencode] WALL-CLOCK BUDGET {total_timeout_s:.0f}s reached "
+                    f"at round={round_idx} — returning best-so-far "
+                    f"({len(''.join(full_content_parts))} chars)"
+                )
+            break
         round_content_parts: list[str] = []
         round_reasoning_parts: list[str] = []
         round_finish_reason: Optional[str] = None
