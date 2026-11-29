@@ -914,7 +914,30 @@ run_fn, generator, load_error = get_generator(
 _gate_timeout_s = (
     600.0 if mode in ("🧠 Software PRD Prompt", "📐 Exhaustive PRD (32k)") else 55.0
 )
-call_llm = make_call_llm(provider, _api_key, model_name, timeout_s=_gate_timeout_s)
+# Deploy-skew safety net: a partially-synced checkout (e.g. Streamlit Cloud
+# running the new app.py against a stale ax_pipeline.py that predates the
+# timeout_s parameter) must never crash the whole app at boot — every mode
+# dies, not just PRD. Try the current signature first; on TypeError (or any
+# other construction failure) build the IDENTICAL gate transport inline from
+# the unified client, which accepts timeout_s in every deployed revision of
+# opencode_client.py. Behavior is the same on both paths.
+try:
+    call_llm = make_call_llm(provider, _api_key, model_name, timeout_s=_gate_timeout_s)
+except Exception:
+    def call_llm(system_prompt: str, user_content: str,
+                 max_tokens=None, temperature: float = 0.3) -> str:
+        result = _opencode_chat(
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+            api_key=_api_key,
+            model=model_name,
+            max_tokens=max_tokens if max_tokens is not None else 8192,
+            temperature=temperature,
+            timeout_s=_gate_timeout_s,
+        )
+        return result.content
 
 # ====================== SESSION STATE ======================
 img_state  = st.session_state.setdefault("img",  {"prompt_history": [], "last_prompt": "", "original_input": ""})
