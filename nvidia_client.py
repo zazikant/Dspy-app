@@ -1,7 +1,7 @@
 """
-MiniMax M3 LLM client — BACK-COMPAT SHIM.
+Hy4 LLM client — BACK-COMPAT SHIM.
 
-MiniMax M3 now rides the exact same client and call path as GLM 5.3:
+Hy4 now rides the exact same client and call path as GLM 5.3:
 opencode_client.py is the single unified OpenCode-gateway implementation
 (streaming, retry, auto-continue chaining, inline <think> filtering —
 identical for both providers; only the model name differs, and the client
@@ -19,7 +19,7 @@ falls back to NVIDIA_NIM_API_KEY for deployments that predate the move to
 the OpenCode gateway.
 
 Gateway: https://opencode.ai/zen/go/v1/chat/completions
-Model:   minimax-m3 (MiniMax M3 reasoning model; replaced gpt-oss-20b 2026-11-29)
+Model:   hy4 (Tencent Hy4 productivity/agent model; replaced MiniMax M3)
 """
 
 from __future__ import annotations
@@ -39,7 +39,7 @@ from opencode_client import (
     ThinkStreamFilter,  # noqa: F401  (re-exported for legacy callers)
 )
 
-NVIDIA_DEFAULT_MODEL = "minimax-m3"
+NVIDIA_DEFAULT_MODEL = "hy4"
 NVIDIA_DEFAULT_TIMEOUT_S = 55.0
 NVIDIA_DEFAULT_TEMPERATURE = 0.5
 NVIDIA_DEFAULT_TOP_P = 1.0
@@ -66,13 +66,13 @@ def nvidia_chat_stream_controlled(
     on_log: Optional[Callable[[str], None]] = None,
     on_chunk: Optional[Callable[[str], None]] = None,
 ) -> NvidiaResult:
-    """Controlled, logged, time-bounded chat completion — MiniMax M3 flavor.
+    """Controlled, logged, time-bounded chat completion — Hy4 flavor.
 
-    Pure delegation to the unified opencode_chat_stream_controlled: MiniMax
-    M3 behaves IDENTICALLY to GLM 5.3 (same streaming, retry, auto-continue,
-    <think> filtering); only the model name and the reasoning field shape
-    (reasoning:{enabled:false} vs reasoning_effort:'low') differ, and the
-    unified client handles that automatically from the model name.
+    Pure delegation to the unified opencode_chat_stream_controlled: Hy4
+    behaves IDENTICALLY to GLM 5.3 (same streaming, retry, auto-continue,
+    <think> filtering); only the model name and the reasoning effort value
+    (reasoning_effort:'none' vs 'low') differ, and the unified client
+    handles that automatically from the model name.
     """
     # Legacy key resolution: prefer OPENCODE_API_KEY, fall back to the
     # historical NVIDIA_NIM_API_KEY for older deployments.

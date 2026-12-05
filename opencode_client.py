@@ -1,10 +1,10 @@
 """
 OpenCode LLM client — the SINGLE unified streaming client for every provider
-in this app (GLM 5.3 and MiniMax M3 alike).
+in this app (GLM 5.3 and Hy4 alike).
 
 Python port of `src/lib/brain/opencode.ts` from zazikant/tradingview-notes-app
 (the GLM-5.3 reference implementation), extended with the auto-continue loop
-and inline <think> filtering ported from the MiniMax client so that BOTH
+and inline <think> filtering ported from the legacy MiniMax client so that BOTH
 providers behave identically: same gateway, same streaming, same retry,
 same continuation chaining, same chain-of-thought hygiene. The provider
 toggle in app.py only changes the model name — nothing else.
@@ -13,25 +13,25 @@ Required env vars:
     OPENCODE_API_KEY   — your OpenCode API key (from https://opencode.ai/)
 
 Gateway: https://opencode.ai/zen/go/v1/chat/completions
-Models:  glm-5.3    (GLM 5.3 thinking model — default provider)
-         minimax-m3 (MiniMax M3 reasoning model — toggle on demand)
+Models:  glm-5.3 (GLM 5.3 thinking model — default provider)
+         hy4      (Tencent Hy4 productivity/agent model — toggle on demand)
 
 Model-aware request body (the ONLY per-model difference; the gateway
 rejects the wrong shape):
-    glm-*     → reasoning_effort:'low'  (GLM 5.3 is a thinking-only model;
-                keeps reasoning overhead minimal while ensuring the final
-                answer lands in `content`. Do NOT combine with
-                thinking:{type:"disabled"} — the gateway rejects it.)
-    minimax-* → reasoning:{enabled:false} (MiniMax M3 is a reasoning model
-                with a toggle, no effort levels — reasoning_effort would be
-                ignored. The gateway does not honor the toggle reliably, so
-                ThinkStreamFilter strips the inline <think> from the stream.)
+    glm-* → reasoning_effort:'low'  (GLM 5.3 is a thinking-only model;
+            keeps reasoning overhead minimal while ensuring the final
+            answer lands in `content`. Do NOT combine with
+            thinking:{type:"disabled"} — the gateway rejects it.)
+    hy4-* → reasoning_effort:'none' (Hy4 is an EFFORT-based reasoning
+            model — catalog metadata: reasoning {effort: ["none","high"]},
+            no toggle. 'none' disables chain-of-thought entirely so the
+            full output budget lands in `content`. Do NOT send the
+            MiniMax-style reasoning:{enabled:false} object.)
 
-CRITICAL: both models emit chain-of-thought. GLM 5.3 does it via a separate
-`reasoning_content` channel; minimax-m3 does it INLINE in content wrapped in
-<think>...</think>. ThinkStreamFilter handles the inline variant for every
-model (a no-op for GLM), so live chunks and accumulated content stay clean
-for both providers.
+CRITICAL: reasoning NEVER streams to the user. GLM 5.3 and Hy4 emit it
+on the separate `reasoning_content` channel; ThinkStreamFilter additionally
+guards against inline <think>...</think> in `content` (legacy MiniMax M3
+behavior) — a no-op for GLM/Hy4, kept as defensive hygiene.
 
 Auto-continue (ported from nvidia_client.py):
     When finish_reason === 'length' the output was truncated at max_tokens.
@@ -75,22 +75,13 @@ OPENCODE_DEFAULT_TOP_P = 1.0
 
 # Per-call output-token cap. The auto-continue loop chains multiple calls
 # to produce longer outputs transparently — for BOTH model families.
-# FAMILY-AWARE: GLM 5.3 is proven at 16,384/call (PRD modes generate
-# document-scale output through it); MiniMax M3 is proven at 8,192/call
-# (the image/video path). Requesting 16,384 from minimax-m3 is the one
-# parameter combination never exercised successfully — the only difference
-# between MiniMax PRD (broken) and MiniMax image (working) — so each
-# family clamps to its own proven ceiling and the auto-continue chain
-# provides the effective length:
-#   glm-5.3    → 8 × 16,384 ≈ 131K output tokens
-#   minimax-m3 → 8 ×  8,192 ≈  65K output tokens (32k-token specs fit)
+# 16,384/call is proven on both (GLM PRD modes generate document-scale
+# output through it; Hy4's catalog output limit is 65,536/call, well above
+# this Streamlit-friendly ceiling). With 7 continuation rounds (8 total
+# calls) that is ~131K tokens of effective output capacity:
+#   glm-5.3 → 8 × 16,384 ≈ 131K output tokens
+#   hy4     → 8 × 16,384 ≈ 131K output tokens (32k-token specs fit)
 MODEL_MAX_TOKENS_CAP = 16384
-MINIMAX_MAX_TOKENS_CAP = 8192
-
-
-def _max_tokens_cap_for(model: str) -> int:
-    """Family-aware per-call ceiling (glm-* 16,384 / minimax-* 8,192)."""
-    return MINIMAX_MAX_TOKENS_CAP if _is_minimax(model) else MODEL_MAX_TOKENS_CAP
 
 # Max auto-continue rounds when the model returns finish_reason === 'length'.
 # 7 rounds gives 8 total calls × 16,384 tokens = ~131K tokens of effective
@@ -150,9 +141,9 @@ def _new_session_id() -> str:
     return str(uuid.uuid4())
 
 
-def _is_minimax(model: str) -> bool:
-    """True for MiniMax-family models (inline <think>, toggle-style reasoning)."""
-    return model.lower().startswith("minimax")
+def _is_hy4(model: str) -> bool:
+    """True for Hy4-family models (Tencent "hy" family — effort-based reasoning)."""
+    return model.lower().startswith("hy4")
 
 
 # ─── Inline <think> filtering (ported from nvidia_client.py) ─────────────────
@@ -170,7 +161,7 @@ def _partial_tag_len(s: str, tag: str) -> int:
 
 
 def strip_think_blocks(text: str) -> str:
-    """Strip MiniMax-style inline chain-of-thought from assembled model output.
+    """Strip inline chain-of-thought from assembled model output.
 
     (See ThinkStreamFilter — the stream filter is the primary defense; this
     is the final-pass cleanup.) An unclosed <think> (truncated mid-reasoning)
@@ -186,11 +177,11 @@ def strip_think_blocks(text: str) -> str:
 class ThinkStreamFilter:
     """Stateful stream filter that removes inline chain-of-thought
     (<think>...</think>) from the token stream AS IT ARRIVES, so live chunks
-    never show reasoning text. Needed for minimax-m3, whose reasoning toggle
-    is NOT reliably honored by the gateway (verified live 2026-11-29: 5/5
-    probe runs still emitted <think>). Applied to every model — a no-op for
-    GLM 5.3, which emits its reasoning on the separate reasoning_content
-    channel instead.
+    never show reasoning text. Defensive hygiene for any model that streams
+    inline <think> (legacy MiniMax M3 did — verified live 2026-11-29: 5/5
+    probe runs still emitted <think> despite the toggle). Applied to every
+    model — a no-op for GLM 5.3 and Hy4, which emit their reasoning on the
+    separate reasoning_content channel instead, never wrapped in <think>.
 
     Handles tags split across chunks by holding back a short suffix that
     could be a partial tag, and swallows the whitespace between </think> and
@@ -315,9 +306,9 @@ def _stream_once(
     Returns (content_parts, reasoning_parts, ttfb_ms, finish_reason).
     Raises requests.HTTPError for non-2xx, requests.exceptions.Timeout on timeout.
     """
-    # Cap max_tokens at the FAMILY per-call cap — auto-continue handles
-    # anything longer by chaining calls (glm-* 16,384 / minimax-* 8,192).
-    effective_max_tokens = min(max_tokens, _max_tokens_cap_for(model))
+    # Cap max_tokens at the per-call cap — auto-continue handles anything
+    # longer by chaining calls (16,384/call for BOTH glm-5.3 and hy4).
+    effective_max_tokens = min(max_tokens, MODEL_MAX_TOKENS_CAP)
     session_id = _new_session_id()
     headers = {
         "Content-Type": "application/json",
@@ -337,13 +328,14 @@ def _stream_once(
     }
     # The ONLY per-model difference in the whole client: the reasoning field
     # shape the gateway expects for each model family.
-    if _is_minimax(model):
-        # MiniMax M3 is a reasoning model with a TOGGLE (catalog metadata:
-        # reasoning {toggle:true}, no effort levels) — reasoning_effort is
-        # IGNORED for it. The toggle turns the chain-of-thought off, but the
-        # gateway does not honor it reliably, so ThinkStreamFilter strips it
-        # from the stream as well.
-        body["reasoning"] = {"enabled": False}
+    if _is_hy4(model):
+        # Hy4 (Tencent, family "hy") is an EFFORT-based reasoning model —
+        # catalog metadata: reasoning {effort: ["none", "high"]}, no toggle.
+        # reasoning_effort:'none' disables chain-of-thought entirely, so the
+        # full token budget lands in `content` (GLM-parity speed). Do NOT
+        # send the MiniMax-style reasoning:{enabled:false} object — hy4 has
+        # no toggle and the gateway expects the effort field instead.
+        body["reasoning_effort"] = "none"
     else:
         # GLM 5.3 is a thinking-only model. We MUST send reasoning_effort:'low'
         # to keep the reasoning overhead minimal while still ensuring the final
@@ -430,8 +422,7 @@ def opencode_chat_stream_controlled(
 ) -> OpenCodeResult:
     """Controlled, logged, time-bounded chat completion with retry + auto-continue.
 
-    The single unified entry point for BOTH providers (GLM 5.3 and MiniMax
-    M3). Returns OpenCodeResult with full content + reasoning + timing
+    The single unified entry point for BOTH providers (GLM 5.3 and Hy4). Returns OpenCodeResult with full content + reasoning + timing
     metadata.
 
     Auto-continue behavior:
@@ -448,15 +439,16 @@ def opencode_chat_stream_controlled(
         `timeout_s` bounds only the GAP between stream bytes (requests read
         timeout), so a slowly trickling stream can run arbitrarily long —
         and the auto-continue chain multiplies that into an unbounded hang
-        (observed with MiniMax M3 PRD modes: inline reasoning saturates
-        every round, each round streams for minutes, the UI shows "under
-        processing" forever). `total_timeout_s` bounds the WHOLE chain:
+        (observed with MiniMax M3 PRD modes, whose inline reasoning
+        saturated every round; kept as a hard stop for every model).
+        `total_timeout_s` bounds the WHOLE chain:
         once expired, no new round starts and everything accumulated so far
         is returned (truncated=True). None = unbounded (legacy behavior).
 
     The reasoning emitted by either model is accumulated internally but NEVER
     streamed to the user (it's chain-of-thought scratchpad — GLM's via the
-    reasoning_content channel, MiniMax's filtered out of the inline stream).
+    reasoning_content channel; legacy MiniMax's filtered out of the inline
+    stream).
     Think-only/empty rounds are retried with a fresh call while rounds remain;
     if every round still produces reasoning but no answer, the reasoning is
     returned as a degraded content fallback (legacy GLM behavior).
@@ -590,7 +582,7 @@ def opencode_chat_stream_controlled(
         round_content = "".join(round_content_parts)
 
         # Models occasionally emit ONLY chain-of-thought (GLM: reasoning on a
-        # separate channel with no content; MiniMax: a <think> block the
+        # separate channel with no content; legacy MiniMax: a <think> block the
         # filter stripped → empty content) when max_tokens is exhausted
         # mid-thought. That is not something to "continue" — there is no
         # partial output to resume from. Retry with a fresh call while rounds
@@ -684,8 +676,6 @@ __all__ = [
     "OPENCODE_GATEWAY",
     "OPENCODE_DEFAULT_MODEL",
     "MODEL_MAX_TOKENS_CAP",
-    "MINIMAX_MAX_TOKENS_CAP",
-    "_max_tokens_cap_for",
     "DEFAULT_MAX_CONTINUATIONS",
     "CONTINUE_USER_PROMPT",
     "OpenCodeResult",

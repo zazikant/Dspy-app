@@ -10,7 +10,7 @@ from opencode_client import (
     OPENCODE_DEFAULT_MODEL as _OPENCODE_DEFAULT_MODEL,
 )
 # NOTE: nvidia_client.py is now a thin back-compat shim over opencode_client.py.
-# BOTH providers (GLM 5.3 / MiniMax M3) go through the SAME unified client —
+# BOTH providers (GLM 5.3 / Hy4) go through the SAME unified client —
 # identical streaming, retry, auto-continue and <think> filtering; the provider
 # toggle below only changes the model name.
 from ax_pipeline import (
@@ -103,13 +103,13 @@ with st.sidebar:
     st.markdown("### 🔌 Provider")
     provider = st.radio(
         "Select Provider",
-        options=["OpenCode (GLM 5.3)", "MiniMax M3 (OpenCode)"],
+        options=["OpenCode (GLM 5.3)", "Hy4 (OpenCode)"],
         index=0,
-        help="GLM 5.3 (default, thinking model) and MiniMax M3 (reasoning model) both ride the SAME unified OpenCode client — identical streaming, retry, auto-continue (~131k output via chained calls) and inline <think> filtering. Toggling only switches the model name; the same OpenCode API key works for both."
+        help="GLM 5.3 (default, thinking model) and Hy4 (Tencent productivity/agent model) both ride the SAME unified OpenCode client — identical streaming, retry, auto-continue (~131k output via chained calls) and <think> filtering. Toggling only switches the model name; the same OpenCode API key works for both."
     )
 
     # ─── Shared OpenCode API key ────────────────────────────────
-    # BOTH providers (GLM 5.3 / MiniMax M3) ride the same opencode.ai
+    # BOTH providers (GLM 5.3 / Hy4) ride the same opencode.ai
     # gateway — the exact same key and the exact same unified client.
     # (Legacy deployments that only set NVIDIA_NIM_API_KEY still work:
     # the client falls back to it.)
@@ -117,7 +117,7 @@ with st.sidebar:
         "OpenCode API Key",
         type="password",
         value=os.getenv("OPENCODE_API_KEY", ""),
-        help="Both GLM 5.3 and MiniMax M3 use the opencode.ai gateway — one key works for both providers. Get one at https://opencode.ai/"
+        help="Both GLM 5.3 and Hy4 use the opencode.ai gateway — one key works for both providers. Get one at https://opencode.ai/"
     )
     if st.button("✅ Apply OpenCode Key", type="primary", use_container_width=True):
         if opencode_key_input.strip():
@@ -143,20 +143,20 @@ with st.sidebar:
         _custom_default = "glm-5.3"
         _caption = "🧠 GLM 5.3 thinking model via opencode.ai gateway · reasoning_effort=low · auto-continue"
     else:
-        # MiniMax M3 — identical call path to GLM 5.3, only the model differs.
+        # Hy4 — identical call path to GLM 5.3, only the model differs.
         model_options = {
-            "MiniMax M3 (identical to GLM path)": "minimax-m3",
+            "Hy4 (identical to GLM path)": "hy4",
             "Custom Model": "custom",
         }
-        _model_select_label = "Select MiniMax M3 Model"
+        _model_select_label = "Select Hy4 Model"
         _model_select_help = (
-            "MiniMax M3 now rides the EXACT same unified client and call path "
-            "as GLM 5.3 — identical streaming, retry, auto-continue and inline "
-            "<think> filtering; only the model name differs. Its inline "
-            "chain-of-thought is filtered from the stream."
+            "Hy4 rides the EXACT same unified client and call path "
+            "as GLM 5.3 — identical streaming, retry, auto-continue and <think> "
+            "filtering; only the model name differs. The client sends "
+            "reasoning_effort='none' so the full token budget lands in the answer."
         )
-        _custom_default = "minimax-m3"
-        _caption = "🧠 MiniMax M3 via opencode.ai gateway — identical behavior to GLM 5.3 · toggle anytime"
+        _custom_default = "hy4"
+        _caption = "🧠 Hy4 via opencode.ai gateway — identical behavior to GLM 5.3 · toggle anytime"
     selected_model_label = st.selectbox(
         _model_select_label,
         options=list(model_options.keys()),
@@ -191,13 +191,12 @@ with st.sidebar:
 is_video_mode    = mode == "🎬 Video Scene Prompt"
 is_prd_mode      = mode == "🧠 Software PRD Prompt"
 is_prd_exhaustive = mode == "📐 Exhaustive PRD (32k)"
-is_minimax       = provider == "MiniMax M3 (OpenCode)"
-# MiniMax M3 + PRD modes: the AX gate's strict-JSON validate and
-# document-scale refine rounds are unreliable with MiniMax's reasoning
-# toggle off, and the user opted out of the validate step for this
-# combination. Generation itself still runs on the identical unified
-# client path (auto-continue, think-filtering) — only the gate is off.
-is_minimax_prd   = is_minimax and (is_prd_mode or is_prd_exhaustive)
+is_hy4           = provider == "Hy4 (OpenCode)"
+# Hy4 + PRD modes: the user opted out of the AX gate's validate step for the
+# non-GLM provider (carried over from the MiniMax M3 days). Generation itself
+# still runs on the identical unified client path (auto-continue,
+# think-filtering) — only the gate is off.
+is_hy4_prd       = is_hy4 and (is_prd_mode or is_prd_exhaustive)
 is_image_mode    = mode == "🎨 Image Prompt"
 
 if is_video_mode:
@@ -489,7 +488,7 @@ ABSOLUTE RULES
             return None, None, f"Unknown mode: {mode}"
 
         # ── Build the unified run_fn ──────────────────────
-        # Both providers (GLM 5.3 / MiniMax M3) bypass dspy.LM and use the SAME
+        # Both providers (GLM 5.3 / Hy4) bypass dspy.LM and use the SAME
         # unified raw streaming client (opencode_client.py). This gives us full
         # control over finish_reason capture and auto-continue on truncation —
         # dspy.LM hides the raw HTTP layer and doesn't expose finish_reason, so
@@ -527,16 +526,16 @@ ABSOLUTE RULES
         per_call_timeout_s = 600.0 if _is_prd_generation else 55.0
         # Wall-clock ceiling for the WHOLE auto-continue chain. timeout_s
         # only bounds the gap BETWEEN stream bytes — a slowly trickling
-        # stream (MiniMax M3's inline reasoning can saturate every round,
+        # stream (a trickling reasoning stream can saturate every round,
         # each round streaming for minutes) previously had no end: 8 rounds
         # × minutes = the "under processing, no completion" hang. PRD modes
         # get a document-scale 900s hard stop; image/video keep 300s. GLM
-        # and healthy MiniMax runs finish far inside both, so working paths
+        # and healthy runs finish far inside both, so working paths
         # are unaffected — only pathological chains are cut.
         total_timeout_s = 900.0 if _is_prd_generation else 300.0
 
         def run_fn(user_input: str, on_chunk=None, on_log=None) -> str:
-            """Unified OpenCode call — same path for GLM 5.3 and MiniMax M3.
+            """Unified OpenCode call — same path for GLM 5.3 and Hy4.
 
             No dspy, no litellm, no RLock. The unified client auto-continues
             on finish_reason:'length' (chained calls within the wall-clock
@@ -1129,7 +1128,7 @@ def call_generator_with_retry(run_fn, user_input, max_retries: int = 3, status=N
 
     # Live progress wiring: the unified run_fn accepts on_chunk/on_log and
     # streams into the status box. Without it, a document-scale PRD
-    # generation (MiniMax M3's inline reasoning can take minutes per round)
+    # generation (a slow reasoning stream can take minutes per round)
     # looks like a frozen "under processing" spinner with no completion.
     _accepts_callbacks = False
     try:
@@ -1220,7 +1219,7 @@ if is_prd_mode or is_prd_exhaustive:
             "every flow and decision mapped, full data schemas and interface contracts, and an Architecture Graveyard "
             "that only grows. Each Grok round makes the document **longer and more precise** — nothing is summarised, "
             "nothing is dropped. Auto-continue chains calls past the per-call cap — "
-            "works with both providers (GLM 5.3 / MiniMax M3) for the full output budget."
+            "works with both providers (GLM 5.3 / Hy4) for the full output budget."
         )
     else:
         st.markdown(
@@ -1294,10 +1293,10 @@ with col1:
                     # the raw output untouched.
                     gate = None
                     try:
-                        if is_minimax_prd:
-                            # MiniMax M3 + PRD: gate skipped (user opt-out) —
+                        if is_hy4_prd:
+                            # Hy4 + PRD: gate skipped (user opt-out) —
                             # v1 renders directly, no validate/refine rounds.
-                            status.update(label="🔍 AX gate skipped for MiniMax PRD (validate off)")
+                            status.update(label="🔍 AX gate skipped for Hy4 PRD (validate off)")
                         else:
                             status.update(label="🔍 AX quality gate: validating…")
                             gate = run_quality_gate(
@@ -1482,10 +1481,10 @@ Create the strongest next version. Incorporate all the valuable patterns and ele
                 # same artifact the validator scored on previous rounds.
                 gate = None
                 try:
-                    if is_minimax_prd:
-                        # MiniMax M3 + PRD: gate skipped (user opt-out) —
+                    if is_hy4_prd:
+                        # Hy4 + PRD: gate skipped (user opt-out) —
                         # the refined vN renders directly, no validate/refine.
-                        status.update(label=f"🔍 AX gate skipped for MiniMax PRD (validate off)")
+                        status.update(label=f"🔍 AX gate skipped for Hy4 PRD (validate off)")
                     else:
                         status.update(label=f"🔍 AX quality gate: validating v{next_v}…")
                         gate = run_quality_gate(

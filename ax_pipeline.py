@@ -2,7 +2,7 @@
 AX DSPy quality gate — ported from atomic-graph-opencode (the "Bible"
 AX DSPy reference implementation), serving this repo's output: the Streamlit
 Scene → Prompt / PRD generator running on a single unified OpenCode gateway
-client (GLM 5.3 default / MiniMax M3 toggle — identical call path, 16,384-
+client (GLM 5.3 default / Hy4 — identical call path, 16,384-
 token cap + auto-continue + inline <think> filtering for both).
 
 The Bible pipeline is: EXTRACT → LINK → VALIDATE → REFINE with a
@@ -57,7 +57,7 @@ from typing import Callable, Dict, List, Optional
 from opencode_client import (
     opencode_chat_stream_controlled as _opencode_chat,
 )
-# NOTE: both providers (GLM 5.3 / MiniMax M3) ride the SAME unified OpenCode
+# NOTE: both providers (GLM 5.3 / Hy4) ride the SAME unified OpenCode
 # client — nvidia_client.py is a thin back-compat shim over opencode_client.py
 # and is no longer imported here.
 
@@ -766,7 +766,7 @@ def make_call_llm(provider: str, api_key: str, model: str,
     """Build the gate's single LLM entry point on top of the repo's unified
     OpenCode gateway client (the GLM 5.3 reference transport).
 
-    Both providers (GLM 5.3 / MiniMax M3) ride the EXACT same call path —
+    Both providers (GLM 5.3 / Hy4) ride the EXACT same call path —
     identical streaming, retry, auto-continue chaining and inline <think>
     filtering; only the model name differs. The Bible's stage-based
     max_tokens values (up to 8192) are safe: the unified client caps each
