@@ -106,7 +106,7 @@ with st.sidebar:
         "Select Provider",
         options=["NVIDIA NIM", "OpenCode (GLM 5.3)"],
         index=0,
-        help="NVIDIA NIM: gpt-oss-20b with auto-continue (up to 32k output via chained calls). OpenCode: GLM 5.3 via opencode.ai gateway, thinking model."
+        help="NVIDIA NIM: Nemotron-3-Ultra-550B with auto-continue (up to ~64k output via chained calls). OpenCode: GLM 5.3 via opencode.ai gateway, thinking model."
     )
 
     if provider == "NVIDIA NIM":
@@ -127,20 +127,20 @@ with st.sidebar:
         opencode_key_input = ""
 
         nvidia_model_options = {
-            "GPT OSS 20B (32k output via auto-continue, default)": "nvidia_nim/openai/gpt-oss-20b",
+            "Nemotron Ultra 550B (64k output via auto-continue, default)": "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b",
             "Custom Model": "custom",
         }
         selected_model_label = st.selectbox(
             "Select NVIDIA NIM Model",
             options=list(nvidia_model_options.keys()),
             index=0,
-            help="GPT OSS 20B has a 4096-token per-call limit; auto-continue chains up to 8 calls (7 continuations) to achieve ~32k tokens of effective output capacity."
+            help="Nemotron Ultra 550B has an 8192-token per-call limit; auto-continue chains up to 8 calls (7 continuations) to achieve ~64k tokens of effective output capacity."
         )
         if selected_model_label == "Custom Model":
-            model_name = st.text_input("Custom Model Name", value="nvidia_nim/openai/gpt-oss-20b")
+            model_name = st.text_input("Custom Model Name", value="nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b")
         else:
             model_name = nvidia_model_options[selected_model_label]
-        st.caption("⚡ 4,096 tokens/call × 8 rounds (auto-continue) = ~32K output · openai/gpt-oss-20b")
+        st.caption("⚡ 8,192 tokens/call × 8 rounds (auto-continue) = ~64K output · nvidia/nemotron-3-ultra-550b-a55b")
     else:
         # OpenCode (GLM 5.3)
         nvidia_key_input = ""
@@ -214,7 +214,7 @@ elif is_prd_exhaustive:
         "No token limits. Every node, every edge, every interface contract written in full. "
         "The Architecture Graveyard grows without bound. "
         "Designed for any architecture — microservices, agent pipelines, event-driven systems, ETL, web apps, and more. "
-        "**Requires NVIDIA NIM (gpt-oss-20b with auto-continue).** Each Grok round expands depth — nothing is summarised, everything is spelled out."
+        "**Requires NVIDIA NIM (Nemotron-3-Ultra-550B with auto-continue).** Each Grok round expands depth — nothing is summarised, everything is spelled out."
     )
 else:
     st.title("🎨 Scene to Image Prompt Generator")
@@ -528,10 +528,9 @@ ABSOLUTE RULES
             return run_fn, None, None
         else:
             # NVIDIA NIM: raw streaming client with auto-continue.
-            # gpt-oss-20b has a 4096-token per-call limit; nvidia_client.py
-            # auto-continues up to 7 times (8 total calls × 4096 = ~32K tokens)
-            # when finish_reason === 'length', producing the full 32k output
-            # the UI advertises.
+            # Nemotron-3-Ultra has an 8192-token per-call limit; nvidia_client.py
+            # auto-continues up to 7 times (8 total calls × 8192 = ~64K tokens)
+            # when finish_reason === 'length'.
             def run_fn(user_input: str) -> str:
                 """Direct NVIDIA call — raw streaming with auto-continue."""
                 result = _nvidia_chat(
@@ -1125,7 +1124,7 @@ if is_prd_mode or is_prd_exhaustive:
             "The generator produces a **fully exhaustive PRD**: every component named and described, "
             "every flow and decision mapped, full data schemas and interface contracts, and an Architecture Graveyard "
             "that only grows. Each Grok round makes the document **longer and more precise** — nothing is summarised, "
-            "nothing is dropped. Recommended with NVIDIA NIM (gpt-oss-20b auto-continue) for the full 32k output budget."
+            "nothing is dropped. Recommended with NVIDIA NIM (Nemotron-3-Ultra-550B auto-continue) for the full 64k output budget."
         )
     else:
         st.markdown(

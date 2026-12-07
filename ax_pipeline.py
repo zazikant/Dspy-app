@@ -1,8 +1,8 @@
 """
 AX DSPy quality gate — ported from atomic-graph-opencode (the "Bible"
 AX DSPy reference implementation), serving this repo's output: the Streamlit
-Scene → Prompt / PRD generator running on NVIDIA NIM (gpt-oss-20b,
-4096-token cap + auto-continue) and OpenCode (GLM 5.3) transports.
+Scene → Prompt / PRD generator running on NVIDIA NIM (Nemotron-3-Ultra-550B,
+8192-token cap + auto-continue) and OpenCode (GLM 5.3) transports.
 
 The Bible pipeline is: EXTRACT → LINK → VALIDATE → REFINE with a
 validate → refine loop gated by a 0.75 threshold. This module provides the

@@ -3,15 +3,15 @@ NVIDIA NIM LLM client — streaming chat completions with auto-continue on trunc
 
 Python port of the TypeScript `nvidia-client.ts` pattern from ax-translator /
 google-ads-subagent-vercel / gsap-animation-pipeline. Each call:
-  - Streams the response (chunk-by-chunk) from openai/gpt-oss-20b
+  - Streams the response (chunk-by-chunk) from nvidia/nemotron-3-ultra-550b-a55b
   - Has a hard per-call timeout (DEFAULT_TIMEOUT_S)
   - Retries once with backoff on transient failures (429 / 5xx / network)
   - Auto-continues when finish_reason === 'length' — automatically sends another
     call with the partial output appended as an assistant message + a generic
     "continue from where you left off" user prompt, then concatenates.
-    gpt-oss-20b has a 4096-token output limit per call; with 7 continuation
-    rounds (8 total calls × 4096 = 32768 tokens), we achieve ~32K tokens of
-    effective output capacity — the same budget the UI advertises.
+    Nemotron-3-Ultra has an 8192-token output limit per call; with 7 continuation
+    rounds (8 total calls × 8192 = 65536 tokens), we achieve ~64K tokens of
+    effective output capacity.
   - Emits structured log lines via on_log so the Streamlit status widget
     can show progress
 
@@ -19,7 +19,7 @@ Required env vars:
     NVIDIA_NIM_API_KEY   — your NVIDIA NIM API key (from https://build.nvidia.com/)
 
 Gateway: https://integrate.api.nvidia.com/v1/chat/completions
-Model:   openai/gpt-oss-20b (20B params, fast ~2-4s TTFB)
+Model:   nvidia/nemotron-3-ultra-550b-a55b (550B MoE, 55B active)
 
 Retry / rate-handling (ported from nvidia.ts):
     Retryable HTTP:   429, 500, 502, 503, 504
@@ -41,23 +41,22 @@ from typing import Callable, Optional
 import requests
 
 NVIDIA_GATEWAY = "https://integrate.api.nvidia.com/v1/chat/completions"
-NVIDIA_DEFAULT_MODEL = "openai/gpt-oss-20b"
+NVIDIA_DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
 NVIDIA_DEFAULT_TIMEOUT_S = 55.0
 NVIDIA_DEFAULT_TEMPERATURE = 0.5
 NVIDIA_DEFAULT_TOP_P = 1.0
 
-# gpt-oss-20b has a hard 4096-token output limit per call. We cap max_tokens
+# Nemotron-3-Ultra has a hard 8192-token output limit per call. We cap max_tokens
 # at this value regardless of what the caller requests — sending higher values
 # would either be silently clamped by the API or cause a 400 error.
-# The auto-continue loop (below) chains multiple 4096-token calls to produce
+# The auto-continue loop (below) chains multiple 8192-token calls to produce
 # longer outputs transparently.
-MODEL_MAX_TOKENS_CAP = 4096
+MODEL_MAX_TOKENS_CAP = 8192
 
 # Max auto-continue rounds when the model returns finish_reason === 'length'.
 # Each round re-calls the model with the partial output appended as an
 # assistant message, asking it to continue. 7 rounds gives 8 total calls
-# × 4096 tokens = 32768 tokens of effective output capacity — matching
-# the "32k output" the UI advertises.
+# × 8192 tokens = 65536 tokens of effective output capacity.
 DEFAULT_MAX_CONTINUATIONS = 7
 
 # Generic continuation prompt used when the model returns finish_reason:'length'.
@@ -157,7 +156,7 @@ def _stream_once(
     Returns (content_parts, reasoning_parts, ttfb_ms, finish_reason).
     Raises requests.HTTPError for non-2xx, requests.exceptions.Timeout on timeout.
     """
-    # Cap max_tokens at the model's hard limit (4096 for gpt-oss-20b).
+    # Cap max_tokens at the model's hard limit (8192 for Nemotron-3-Ultra).
     effective_max_tokens = min(max_tokens, MODEL_MAX_TOKENS_CAP)
     headers = {
         "Content-Type": "application/json",
@@ -171,10 +170,10 @@ def _stream_once(
         "temperature": temperature,
         "top_p": top_p,
         "stream": True,
-        # gpt-oss-20b is a reasoning model. reasoning_effort:'low' keeps TTFB
-        # fast (~2-4s) while still producing a small reasoning trail for
-        # debugging. NVIDIA's API accepts this param for reasoning models and
-        # silently ignores it for non-reasoning models.
+        # Nemotron-3 is a reasoning model. reasoning_effort:'low' keeps TTFB
+        # fast (~4s) while still producing a small reasoning trail for
+        # debugging. Without it the model defaults to 'high' reasoning and
+        # can spend 40s+ before the first content token.
         "reasoning_effort": "low",
     }
     if on_log:
@@ -264,8 +263,8 @@ def nvidia_chat_stream_controlled(
         where you left off" user prompt, then concatenate. The caller sees
         continuous content with no visible boundary between the original call
         and continuation(s). Capped at max_continuations (default 7) to
-        achieve ~32K tokens of effective output capacity with gpt-oss-20b's
-        4096-token per-call limit.
+        achieve ~64K tokens of effective output capacity with Nemotron-3-Ultra's
+        8192-token per-call limit.
     """
     api_key = api_key or os.getenv("NVIDIA_NIM_API_KEY", "")
     if not api_key:
@@ -275,8 +274,8 @@ def nvidia_chat_stream_controlled(
     model = model or NVIDIA_DEFAULT_MODEL
     call_start = time.time()
 
-    # Strip the litellm provider prefix (e.g. "nvidia_nim/openai/gpt-oss-20b"
-    # → "openai/gpt-oss-20b") — we call NVIDIA's API directly, not via litellm.
+    # Strip the litellm provider prefix (e.g. "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
+    # → "nvidia/nemotron-3-ultra-550b-a55b") — we call NVIDIA's API directly, not via litellm.
     if model.startswith("nvidia_nim/"):
         model = model[len("nvidia_nim/"):]
 
